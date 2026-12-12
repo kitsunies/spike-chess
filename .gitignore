@@ -6,7 +6,7 @@
 *.profdata
 *.pgn
 *.log
-*.nnue
+/*.nnue
 config.json
 /train/data
 /train/.venv

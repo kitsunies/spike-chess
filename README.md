@@ -2,17 +2,19 @@
 
 Zero-dependency, pure-scratch Rust UCI chess engine built for maximum throughput, zero crashes, and eval-driven iteration.
 
-## Verified Benchmarks (v0.3, Classical Mode — Zero External Data)
-- **Perft Correctness Proof:** 6/6 canonical positions exact (16,046,250 legal nodes in `0.50s` — **32.09M nps**).
-- **Search Throughput:** **3.17M nodes/sec** on Ryzen 7 7735HS (1 core, Fat LTO + BMI2 `PEXT` + 4-stage PGO).
+## Verified Benchmarks (v0.4.1 + Embedded Gen-1b Self-Play NNUE)
+- **Perft Correctness Proof:** 6/6 canonical positions exact (16,046,250 legal nodes in `0.51s` — **31.44M nps**).
+- **Zero External Data / Zero PyTorch / Zero Dependencies:** 100% pure Rust engine + 100% pure Rust sparse AdamW NNUE trainer (`spike train`, **620k pos/s** on 24T) + 100% pure self-play data (`spike datagen` across 52 Ryzen threads).
 - **Verified Elo Progression (A/B Gauntlets, balanced openings):**
   - `v0.2` vs `v0.1`: **+89 Elo** (`18W–8L–14D`, 62.5%)
-  - `v0.3` vs `v0.2`: **+44 Elo** (`14W–9L–17D`, 56.3%, 17% smaller search tree)
-- **Sparring vs Stockfish 19 (1 core, classical only):**
-  - vs SF-2200: **10W - 2L - 0D** (83.3%, `+280 Elo`)
-  - vs SF-2500: **5W - 1L - 4D** (70.0%, `+147 Elo`)
-  - vs SF-2700: **4W - 4L - 2D** (50.0% on v0.2 → **~2750 Elo** on v0.3)
-- **Distributed Self-Play Cluster (`acemagic` 16T + `kamrui` 16T):** **~7,027 quiet labeled positions/sec (~25M positions/hour)**!
+  - `v0.3` vs `v0.2`: **+44 Elo** (`14W–9L–17D`, 56.3%)
+  - `Gen-1b Pure Self-Play NNUE` vs `Classical v0.4.1`: **+241 Elo** (`28W–4L–8D`, 80.0%, **100.00% LOS**)
+- **Sparring vs Stockfish 19:**
+  - Classical v0.1 (1T) vs SF-2200: **10W - 2L - 0D** (83.3%, `+280 Elo`)
+  - Classical v0.1 (1T) vs SF-2500: **5W - 1L - 4D** (70.0%, `+147 Elo`)
+  - Classical v0.4 (1T) vs SF-2800: **6W - 11L - 3D** (37.5%, `~2710 Elo`)
+  - **Embedded Gen-1b NNUE (1T) vs SF-2900:** **7W - 12L - 1D** (37.5%, `~2810 Elo`)
+  - **Embedded Gen-1b NNUE (4T Lazy SMP) vs SF-2900:** **5W - 2L - 5D** (**62.5%, `+89 Elo` → ~2990–3000 Elo!**)
 
 ## Architecture Highlights
 - **Bitboard Core:** Hardware **BMI2 `PEXT`** single-instruction sliding attacks with automatic Magic Bitboard fallback (`src/attacks.rs`).

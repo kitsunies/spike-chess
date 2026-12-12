@@ -104,8 +104,8 @@ pub fn get_network() -> Option<Arc<NnueNetwork>> {
     #[cfg(feature = "embed-nnue")]
     {
         let net = EMBEDDED_NET.get_or_init(|| {
-            const RAW: &[u8] = include_bytes!("../spike.nnue");
-            parse_bytes(RAW).expect("valid embedded spike.nnue")
+            const RAW: &[u8] = include_bytes!("../nets/spike.nnue");
+            parse_bytes(RAW).expect("valid embedded nets/spike.nnue")
         });
         return Some(net.clone());
     }

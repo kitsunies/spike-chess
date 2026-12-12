@@ -36,6 +36,7 @@ fn main() {
                 let mut nodes = 6000u64;
                 let mut seed = 1u64;
                 let mut out = "train/data/selfplay.txt".to_string();
+                let mut evalfile: Option<String> = None;
                 let mut i = 2;
                 while i < args.len() {
                     match args[i].as_str() {
@@ -59,10 +60,21 @@ fn main() {
                             out = args[i + 1].clone();
                             i += 1;
                         }
+                        "--evalfile" if i + 1 < args.len() => {
+                            evalfile = Some(args[i + 1].clone());
+                            i += 1;
+                        }
                         _ => {}
                     }
                     i += 1;
                 }
+                #[cfg(feature = "nnue")]
+                if let Some(ref ef) = evalfile {
+                    nnue::load_from_file(ef).expect("failed to load --evalfile for datagen");
+                    println!("Loaded NNUE for datagen: {ef}");
+                }
+                #[cfg(not(feature = "nnue"))]
+                let _ = evalfile;
                 datagen::run_datagen(games, threads, nodes, seed, &out);
                 return;
             }
