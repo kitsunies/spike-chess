@@ -18,17 +18,24 @@ if [[ ! -x "$SPIKE" ]]; then
 fi
 
 CONCURRENCY="${CONCURRENCY:-4}"
+OPENINGS="$ROOT/scripts/openings.epd"
+OPENING_ARGS=()
+if [[ -f "$OPENINGS" ]]; then
+  OPENING_ARGS=(-openings file="$OPENINGS" format=epd order=random)
+fi
 
 case "$MODE" in
   vs-stockfish)
     ELO="${2:-1800}"
     GAMES="${3:-20}"
     TC="${4:-2+0.05}"
-    echo "=== Running $GAMES games: Spike vs Stockfish (UCI_Elo=$ELO) at TC=$TC (concurrency=$CONCURRENCY) ==="
+    THREADS="${5:-1}"
+    echo "=== Running $GAMES games: Spike (t=$THREADS) vs Stockfish (UCI_Elo=$ELO) at TC=$TC (concurrency=$CONCURRENCY) ==="
     "$FASTCHESS" \
-      -engine cmd="$SPIKE" name="Spike" option.Hash=32 option.Contempt=15 \
+      -engine cmd="$SPIKE" name="Spike" option.Hash=32 option.Contempt=15 option.Threads="$THREADS" \
       -engine cmd="$STOCKFISH" name="SF-$ELO" option.UCI_LimitStrength=true option.UCI_Elo="$ELO" option.Hash=32 \
       -each tc="$TC" \
+      "${OPENING_ARGS[@]}" \
       -rounds "$((GAMES / 2))" -repeat \
       -concurrency "$CONCURRENCY" \
       -recover \
@@ -44,6 +51,7 @@ case "$MODE" in
       -engine cmd="$CANDIDATE" name="Candidate" option.Hash=32 \
       -engine cmd="$BASELINE" name="Baseline" option.Hash=32 \
       -each tc="$TC" \
+      "${OPENING_ARGS[@]}" \
       -rounds "$((GAMES / 2))" -repeat \
       -concurrency "$CONCURRENCY" \
       -recover \

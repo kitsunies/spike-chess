@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Zero-dependency HTTP JSON API wrapper for the Spike chess engine.
+
+Endpoints:
+  GET  /health   -> {"status": "ok", "engine": "Spike 0.1.0", "alive": true}
+  POST /move     -> JSON {"fen": "...", "movetime_ms": 200} -> {"move": "e2e4"}
+  POST /newgame  -> Reset engine transposition table and heuristics
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Optional
+
+# Support both `python3 adapters/http_server.py` and `python3 -m adapters.http_server`.
+_ADAPTERS_DIR = Path(__file__).resolve().parent
+if str(_ADAPTERS_DIR) not in sys.path:
+    sys.path.insert(0, str(_ADAPTERS_DIR))
+
+from spike_uci import SpikeEngine, SpikeEngineError  # noqa: E402
+
+_MAX_BODY_BYTES = 1_048_576  # 1 MiB safety cap
+
+
+class SpikeHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer holding a shared SpikeEngine and thread lock."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        engine: SpikeEngine,
+        *,
+        default_movetime_ms: int = 200,
+        quiet: bool = False,
+    ) -> None:
+        self.engine = engine
+        self.engine_lock = threading.Lock()
+        self.default_movetime_ms = int(default_movetime_ms)
+        self.quiet = quiet
+        super().__init__(server_address, SpikeRequestHandler)
+
+
+class SpikeRequestHandler(BaseHTTPRequestHandler):
+    server: SpikeHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        if not self.server.quiet:
+            super().log_message(format, *args)
+
+    def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(int(status))
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            return {}
+        try:
+            length = int(length_header)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length < 0 or length > _MAX_BODY_BYTES:
+            raise ValueError(f"Request body too large (max {_MAX_BODY_BYTES} bytes)")
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON payload: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(int(HTTPStatus.NO_CONTENT))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
+            engine = self.server.engine
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "engine": engine.engine_id.get("name", "Spike"),
+                    "alive": engine.is_alive(),
+                    "restarts": engine.restart_count,
+                },
+            )
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+
+        if path == "/newgame":
+            try:
+                with self.server.engine_lock:
+                    self.server.engine.new_game()
+            except SpikeEngineError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"status": "ok"})
+            return
+
+        if path != "/move":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
+            return
+
+        try:
+            payload = self._read_json_body()
+            fen = payload.get("fen")
+            if fen is not None and not isinstance(fen, str):
+                raise ValueError("'fen' must be a string")
+
+            moves = payload.get("moves")
+            if moves is not None and (
+                not isinstance(moves, list) or not all(isinstance(m, str) for m in moves)
+            ):
+                raise ValueError("'moves' must be a list of UCI move strings")
+
+            def _opt_int(key: str, default: Optional[int] = None) -> Optional[int]:
+                val = payload.get(key, default)
+                if val is None:
+                    return None
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(f"'{key}' must be an integer")
+                return int(val)
+
+            movetime_ms = _opt_int("movetime_ms")
+            wtime_ms = _opt_int("wtime_ms")
+            btime_ms = _opt_int("btime_ms")
+            winc_ms = _opt_int("winc_ms", 0) or 0
+            binc_ms = _opt_int("binc_ms", 0) or 0
+            depth = _opt_int("depth")
+            movestogo = _opt_int("movestogo")
+            nodes = _opt_int("nodes")
+            new_game = bool(payload.get("new_game", False))
+
+            if (
+                movetime_ms is None
+                and wtime_ms is None
+                and btime_ms is None
+                and depth is None
+                and nodes is None
+            ):
+                movetime_ms = self.server.default_movetime_ms
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        try:
+            with self.server.engine_lock:
+                if new_game:
+                    self.server.engine.new_game()
+                move = self.server.engine.best_move(
+                    fen=fen,
+                    moves=moves,
+                    wtime_ms=wtime_ms,
+                    btime_ms=btime_ms,
+                    winc_ms=winc_ms,
+                    binc_ms=binc_ms,
+                    movetime_ms=movetime_ms,
+                    depth=depth,
+                    movestogo=movestogo,
+                    nodes=nodes,
+                )
+        except SpikeEngineError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            return
+
+        self._send_json(HTTPStatus.OK, {"move": move})
+
+
+def create_server(
+    host: str = "0.0.0.0",
+    port: int = 8080,
+    *,
+    binary_path: Optional[str] = None,
+    hash_mb: Optional[int] = None,
+    threads: Optional[int] = None,
+    move_overhead_ms: Optional[int] = None,
+    eval_file: Optional[str] = None,
+    own_book: Optional[bool] = None,
+    default_movetime_ms: int = 200,
+    hard_timeout: float = 30.0,
+    quiet: bool = False,
+) -> SpikeHTTPServer:
+    """Create and configure a SpikeHTTPServer ready to serve requests."""
+    options: dict[str, Any] = {}
+    if hash_mb is not None:
+        options["Hash"] = hash_mb
+    if threads is not None:
+        options["Threads"] = threads
+    if move_overhead_ms is not None:
+        options["Move Overhead"] = move_overhead_ms
+    if eval_file:
+        options["EvalFile"] = eval_file
+    if own_book is not None:
+        options["OwnBook"] = own_book
+
+    engine = SpikeEngine(
+        binary_path=binary_path,
+        hard_timeout=hard_timeout,
+        options=options,
+    )
+    return SpikeHTTPServer(
+        (host, port),
+        engine,
+        default_movetime_ms=default_movetime_ms,
+        quiet=quiet,
+    )
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Spike Chess HTTP API server (stdlib only)")
+    parser.add_argument("--host", default=os.environ.get("SPIKE_HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
+    parser.add_argument("--binary", default=None, help="Path to spike binary (default: auto/SPIKE_BIN)")
+    parser.add_argument("--hash", dest="hash_mb", type=int, default=64, help="UCI Hash MB")
+    parser.add_argument("--threads", type=int, default=1, help="UCI Threads")
+    parser.add_argument("--move-overhead", type=int, default=25, help="UCI Move Overhead ms")
+    parser.add_argument("--eval-file", default=None, help="Optional NNUE EvalFile path")
+    parser.add_argument("--own-book", action="store_true", help="Enable Spike built-in opening book")
+    parser.add_argument(
+        "--default-movetime",
+        type=int,
+        default=200,
+        help="Default movetime_ms when request omits time/depth limits",
+    )
+    parser.add_argument(
+        "--hard-timeout",
+        type=float,
+        default=30.0,
+        help="Hard per-move subprocess timeout in seconds",
+    )
+    parser.add_argument("--quiet", action="store_true", help="Suppress per-request access logs")
+    args = parser.parse_args(argv)
+
+    server = create_server(
+        host=args.host,
+        port=args.port,
+        binary_path=args.binary,
+        hash_mb=args.hash_mb,
+        threads=args.threads,
+        move_overhead_ms=args.move_overhead,
+        eval_file=args.eval_file,
+        own_book=True if args.own_book else None,
+        default_movetime_ms=args.default_movetime,
+        hard_timeout=args.hard_timeout,
+        quiet=args.quiet,
+    )
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    bound_host, bound_port = server.server_address[:2]
+    print(
+        f"Spike HTTP server listening on http://{bound_host}:{bound_port} "
+        f"(binary={server.engine.binary_path}, engine={server.engine.engine_id.get('name', 'Spike')})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        server.engine.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

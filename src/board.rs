@@ -13,6 +13,7 @@ pub struct UndoState {
     pub ep_sq: u8,
     pub halfmove: u16,
     pub hash: u64,
+    pub pawn_hash: u64,
 }
 
 #[derive(Clone)]
@@ -26,6 +27,7 @@ pub struct Board {
     pub halfmove: u16,
     pub fullmove: u16,
     pub hash: u64,
+    pub pawn_hash: u64,
     pub history: Vec<UndoState>,
 }
 
@@ -45,6 +47,7 @@ impl Board {
             halfmove: 0,
             fullmove: 1,
             hash: 0,
+            pawn_hash: 0,
             history: Vec::with_capacity(512),
         };
 
@@ -120,7 +123,76 @@ impl Board {
         }
 
         b.hash = b.compute_hash();
+        b.pawn_hash = b.compute_pawn_hash();
         Ok(b)
+    }
+
+    pub fn to_fen(&self) -> String {
+        let mut s = String::with_capacity(80);
+        for r in (0..8).rev() {
+            let mut empty = 0;
+            for f in 0..8 {
+                let sq = r * 8 + f;
+                let p = self.mailbox[sq];
+                if p == Piece::None {
+                    empty += 1;
+                } else {
+                    if empty > 0 {
+                        s.push((b'0' + empty) as char);
+                        empty = 0;
+                    }
+                    let ch = match p {
+                        Piece::Pawn => 'p',
+                        Piece::Knight => 'n',
+                        Piece::Bishop => 'b',
+                        Piece::Rook => 'r',
+                        Piece::Queen => 'q',
+                        Piece::King => 'k',
+                        Piece::None => unreachable!(),
+                    };
+                    let ch = if (self.colors[0] & (1u64 << sq)) != 0 {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    s.push(ch);
+                }
+            }
+            if empty > 0 {
+                s.push((b'0' + empty) as char);
+            }
+            if r > 0 {
+                s.push('/');
+            }
+        }
+        s.push(' ');
+        s.push(if self.side == Color::White { 'w' } else { 'b' });
+        s.push(' ');
+        if self.castling == 0 {
+            s.push('-');
+        } else {
+            if (self.castling & CASTLE_WK) != 0 {
+                s.push('K');
+            }
+            if (self.castling & CASTLE_WQ) != 0 {
+                s.push('Q');
+            }
+            if (self.castling & CASTLE_BK) != 0 {
+                s.push('k');
+            }
+            if (self.castling & CASTLE_BQ) != 0 {
+                s.push('q');
+            }
+        }
+        s.push(' ');
+        if self.ep_sq < 64 {
+            s.push((b'a' + (self.ep_sq & 7)) as char);
+            s.push((b'1' + (self.ep_sq >> 3)) as char);
+        } else {
+            s.push('-');
+        }
+        s.push_str(&format!(" {} {}", self.halfmove, self.fullmove));
+        s
     }
 
     #[inline(always)]
@@ -186,6 +258,20 @@ impl Board {
         h
     }
 
+    pub fn compute_pawn_hash(&self) -> u64 {
+        let z = zobrist::keys();
+        let mut h = 0u64;
+        for c in 0..2 {
+            let mut bb = self.pieces[Piece::Pawn.index()] & self.colors[c];
+            while bb != 0 {
+                let sq = bb.trailing_zeros() as usize;
+                bb &= bb - 1;
+                h ^= z.piece[c][Piece::Pawn.index()][sq];
+            }
+        }
+        h
+    }
+
     /// True if `sq` is attacked by any piece of `by_color`.
     #[inline(always)]
     pub fn is_sq_attacked(&self, sq: usize, by_color: Color) -> bool {
@@ -228,8 +314,6 @@ impl Board {
         (mine & np) != 0
     }
 
-    /// Returns true if move is legal (does not leave own king in check).
-    /// If illegal, the board is immediately unmade and `false` is returned.
     #[inline]
     pub fn make_move(&mut self, m: Move) -> bool {
         let z = zobrist::keys();
@@ -254,43 +338,53 @@ impl Board {
             ep_sq: self.ep_sq,
             halfmove: self.halfmove,
             hash: self.hash,
+            pawn_hash: self.pawn_hash,
         });
 
         let mut h = self.hash;
+        let mut ph = self.pawn_hash;
         if self.ep_sq < 64 {
             h ^= z.ep_file[(self.ep_sq & 7) as usize];
             self.ep_sq = 64;
         }
         h ^= z.castle[self.castling as usize];
 
-        // Update halfmove clock
         if moved == Piece::Pawn || m.is_capture() {
             self.halfmove = 0;
         } else {
             self.halfmove += 1;
         }
 
-        // Remove captured piece
         if flags == Move::FLAG_EP_CAPTURE {
             let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
             self.remove_piece(them, Piece::Pawn, cap_sq);
-            h ^= z.piece[them_i][Piece::Pawn.index()][cap_sq];
+            let k = z.piece[them_i][Piece::Pawn.index()][cap_sq];
+            h ^= k;
+            ph ^= k;
         } else if captured != Piece::None {
             self.remove_piece(them, captured, to);
-            h ^= z.piece[them_i][captured.index()][to];
+            let k = z.piece[them_i][captured.index()][to];
+            h ^= k;
+            if captured == Piece::Pawn {
+                ph ^= k;
+            }
         }
 
-        // Move / promote own piece
         if m.is_promotion() {
             let promo = m.promo_piece();
             self.remove_piece(us, Piece::Pawn, from);
             self.put_piece(us, promo, to);
-            h ^= z.piece[us_i][Piece::Pawn.index()][from];
-            h ^= z.piece[us_i][promo.index()][to];
+            let pk = z.piece[us_i][Piece::Pawn.index()][from];
+            h ^= pk ^ z.piece[us_i][promo.index()][to];
+            ph ^= pk;
         } else {
             self.move_piece(us, moved, from, to);
-            h ^= z.piece[us_i][moved.index()][from];
-            h ^= z.piece[us_i][moved.index()][to];
+            let kf = z.piece[us_i][moved.index()][from];
+            let kt = z.piece[us_i][moved.index()][to];
+            h ^= kf ^ kt;
+            if moved == Piece::Pawn {
+                ph ^= kf ^ kt;
+            }
 
             match flags {
                 Move::FLAG_DOUBLE_PAWN => {
@@ -301,14 +395,14 @@ impl Board {
                 Move::FLAG_KING_CASTLE => {
                     let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
                     self.move_piece(us, Piece::Rook, rf, rt);
-                    h ^= z.piece[us_i][Piece::Rook.index()][rf];
-                    h ^= z.piece[us_i][Piece::Rook.index()][rt];
+                    h ^= z.piece[us_i][Piece::Rook.index()][rf]
+                        ^ z.piece[us_i][Piece::Rook.index()][rt];
                 }
                 Move::FLAG_QUEEN_CASTLE => {
                     let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
                     self.move_piece(us, Piece::Rook, rf, rt);
-                    h ^= z.piece[us_i][Piece::Rook.index()][rf];
-                    h ^= z.piece[us_i][Piece::Rook.index()][rt];
+                    h ^= z.piece[us_i][Piece::Rook.index()][rf]
+                        ^ z.piece[us_i][Piece::Rook.index()][rt];
                 }
                 _ => {}
             }
@@ -318,6 +412,7 @@ impl Board {
         h ^= z.castle[self.castling as usize];
         h ^= z.side;
         self.hash = h;
+        self.pawn_hash = ph;
 
         if us == Color::Black {
             self.fullmove += 1;
@@ -376,6 +471,7 @@ impl Board {
         self.ep_sq = undo.ep_sq;
         self.halfmove = undo.halfmove;
         self.hash = undo.hash;
+        self.pawn_hash = undo.pawn_hash;
     }
 
     #[inline]
@@ -387,6 +483,7 @@ impl Board {
             ep_sq: self.ep_sq,
             halfmove: self.halfmove,
             hash: self.hash,
+            pawn_hash: self.pawn_hash,
         });
         if self.ep_sq < 64 {
             self.hash ^= z.ep_file[(self.ep_sq & 7) as usize];
@@ -405,10 +502,9 @@ impl Board {
         self.ep_sq = undo.ep_sq;
         self.halfmove = undo.halfmove;
         self.hash = undo.hash;
+        self.pawn_hash = undo.pawn_hash;
     }
 
-    /// Checks whether the current position is a draw by repetition or 50-move rule.
-    /// In search, a single repetition inside the search tree or 2 prior occurrences in game history counts as a draw.
     #[inline]
     pub fn is_draw(&self, search_ply: usize) -> bool {
         if self.halfmove >= 100 {
@@ -416,28 +512,24 @@ impl Board {
         }
         let len = self.history.len();
         let max_back = (self.halfmove as usize).min(len);
-        if max_back < 4 {
-            return false;
-        }
-        let mut reps = 0;
-        let mut idx = len;
-        let mut step = 0;
-        while step + 2 <= max_back {
-            idx -= 2;
-            step += 2;
-            if self.history[idx].hash == self.hash {
-                // Any repeat inside the search tree is immediately a draw;
-                // before the root, require 2 prior occurrences (3-fold total).
-                if step <= search_ply {
-                    return true;
-                }
-                reps += 1;
-                if reps >= 2 {
-                    return true;
+        if max_back >= 4 {
+            let mut reps = 0;
+            let mut idx = len;
+            let mut step = 0;
+            while step + 2 <= max_back {
+                idx -= 2;
+                step += 2;
+                if self.history[idx].hash == self.hash {
+                    if step <= search_ply {
+                        return true;
+                    }
+                    reps += 1;
+                    if reps >= 2 {
+                        return true;
+                    }
                 }
             }
         }
-        // Insufficient material draw (K vs K, K+N vs K, K+B vs K)
         let total = self.occ().count_ones();
         if total == 2 {
             return true;
@@ -478,8 +570,10 @@ impl Board {
         }
         s.push_str("  +----------------\n    a b c d e f g h\n");
         s.push_str(&format!(
-            "Side: {:?} | Hash: {:016x} | Halfmove: {}\n",
-            self.side, self.hash, self.halfmove
+            "FEN: {}\nHash: {:016x} | Halfmove: {}\n",
+            self.to_fen(),
+            self.hash,
+            self.halfmove
         ));
         s
     }

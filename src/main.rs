@@ -1,6 +1,7 @@
 mod attacks;
 mod board;
 mod book;
+mod datagen;
 mod eval;
 mod movegen;
 #[cfg(feature = "nnue")]
@@ -25,6 +26,37 @@ fn main() {
                 if !ok {
                     std::process::exit(1);
                 }
+                return;
+            }
+            "datagen" => {
+                let mut games = 200usize;
+                let mut threads = 4usize;
+                let mut nodes = 6000u64;
+                let mut out = "train/data/selfplay.txt".to_string();
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--games" if i + 1 < args.len() => {
+                            games = args[i + 1].parse().unwrap_or(games);
+                            i += 1;
+                        }
+                        "--threads" if i + 1 < args.len() => {
+                            threads = args[i + 1].parse().unwrap_or(threads);
+                            i += 1;
+                        }
+                        "--nodes" if i + 1 < args.len() => {
+                            nodes = args[i + 1].parse().unwrap_or(nodes);
+                            i += 1;
+                        }
+                        "--out" if i + 1 < args.len() => {
+                            out = args[i + 1].clone();
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                datagen::run_datagen(games, threads, nodes, &out);
                 return;
             }
             _ => {}

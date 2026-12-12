@@ -1,8 +1,8 @@
 use crate::board::Board;
 use crate::book;
-use crate::eval::evaluate;
+use crate::eval::{PawnTable, evaluate};
 use crate::movegen::{parse_uci_move, perft};
-use crate::search::{SearchLimits, Searcher};
+use crate::search::{SearchLimits, Searcher, search_smp};
 use crate::tt::TranspositionTable;
 use crate::types::Color;
 use std::io::{self, BufRead, Write};
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const ENGINE_NAME: &str = "Spike";
-pub const ENGINE_VERSION: &str = "0.1.0";
+pub const ENGINE_VERSION: &str = "0.2.0";
 
 const BENCH_FENS: &[&str] = &[
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -101,7 +101,7 @@ pub fn run_perft_suite() -> bool {
 }
 
 pub fn run_bench(depth: i32) {
-    let mut tt = TranspositionTable::new_mb(32);
+    let tt = TranspositionTable::new_mb(32);
     let mut searcher = Searcher::new(15);
     let mut total_nodes = 0u64;
     let t0 = Instant::now();
@@ -112,7 +112,7 @@ pub fn run_bench(depth: i32) {
         searcher.clear_heuristics();
         let res = searcher.search(
             &mut board,
-            &mut tt,
+            &tt,
             SearchLimits {
                 max_depth: depth,
                 silent: true,
@@ -177,7 +177,6 @@ pub fn uci_loop() {
                 move_history_uci.clear();
             }
             "setoption" => {
-                // Parse: setoption name <name...> value <val...>
                 if let Some(name_pos) = tokens.iter().position(|&t| t == "name") {
                     let val_pos = tokens.iter().position(|&t| t == "value");
                     let name = match val_pos {
@@ -331,9 +330,7 @@ pub fn uci_loop() {
                     limits.hard_time_ms = hard;
                 }
 
-                // Multi-thread helper placeholder (Lazy SMP ready if Threads > 1)
-                let _ = threads;
-                let res = searcher.search(&mut board, &mut tt, limits);
+                let res = search_smp(&mut searcher, &mut board, &tt, limits, threads, &stop_flag);
                 println!("bestmove {}", res.best_move.to_uci());
                 let _ = stdout.flush();
             }
@@ -358,7 +355,8 @@ pub fn uci_loop() {
                 run_perft_suite();
             }
             "eval" => {
-                println!("static eval: {} cp", evaluate(&board));
+                let mut pt = PawnTable::new();
+                println!("static eval: {} cp", evaluate(&board, &mut pt));
             }
             "d" => {
                 print!("{}", board.display());
