@@ -6,6 +6,7 @@
 *.pgn
 *.log
 *.nnue
+config.json
 /train/data
 /train/.venv
 __pycache__/
