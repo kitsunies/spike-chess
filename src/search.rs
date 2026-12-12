@@ -591,7 +591,7 @@ impl Searcher {
                 let mut beta = (prev_score + delta).min(INF);
                 let mut d = depth;
                 loop {
-                    let s = self.negamax(board, tt, d, 0, alpha, beta, true, Move::NULL);
+                    let s = self.negamax(board, tt, d, 0, alpha, beta, true, false, Move::NULL);
                     if self.stop_flag {
                         break s;
                     }
@@ -614,7 +614,7 @@ impl Searcher {
                     }
                 }
             } else {
-                self.negamax(board, tt, depth, 0, -INF, INF, true, Move::NULL)
+                self.negamax(board, tt, depth, 0, -INF, INF, true, false, Move::NULL)
             };
 
             if self.stop_flag && depth > 1 {
@@ -727,6 +727,7 @@ impl Searcher {
         mut alpha: i32,
         beta: i32,
         can_null: bool,
+        cut_node: bool,
         prev_move: Move,
     ) -> i32 {
         if ply < MAX_PLY {
@@ -859,6 +860,7 @@ impl Searcher {
                     -beta,
                     -beta + 1,
                     false,
+                    !cut_node,
                     Move::NULL,
                 );
                 board.unmake_null_move();
@@ -879,6 +881,7 @@ impl Searcher {
                         ply,
                         beta - 1,
                         beta,
+                        false,
                         false,
                         prev_move,
                     );
@@ -920,6 +923,7 @@ impl Searcher {
                             -pc_beta,
                             -pc_beta + 1,
                             true,
+                            !cut_node,
                             cm,
                         );
                     }
@@ -1016,6 +1020,7 @@ impl Searcher {
                         s_beta - 1,
                         s_beta,
                         true,
+                        cut_node,
                         prev_move,
                     );
                     self.excluded_move[ply] = Move::NULL;
@@ -1058,13 +1063,25 @@ impl Searcher {
             let mut score;
 
             if legal_count == 1 {
-                score = -self.negamax(board, tt, new_depth, ply + 1, -beta, -alpha, true, m);
+                score = -self.negamax(
+                    board,
+                    tt,
+                    new_depth,
+                    ply + 1,
+                    -beta,
+                    -alpha,
+                    true,
+                    if is_pv { false } else { !cut_node },
+                    m,
+                );
             } else {
                 let mut r = 0;
                 if depth >= 3 && legal_count >= 3 && is_quiet && !in_check && !gives_check {
                     r = lmr_reduction(depth, legal_count);
                     if is_pv {
                         r -= 1;
+                    } else if cut_node {
+                        r += 1;
                     }
                     if improving {
                         r -= 1;
@@ -1087,6 +1104,7 @@ impl Searcher {
                     -alpha - 1,
                     -alpha,
                     true,
+                    true,
                     m,
                 );
 
@@ -1102,12 +1120,13 @@ impl Searcher {
                         -alpha - 1,
                         -alpha,
                         true,
+                        !cut_node,
                         m,
                     );
                 }
 
                 if score > alpha && score < beta {
-                    score = -self.negamax(board, tt, new_depth, ply + 1, -beta, -alpha, true, m);
+                    score = -self.negamax(board, tt, new_depth, ply + 1, -beta, -alpha, true, false, m);
                 }
             }
 
