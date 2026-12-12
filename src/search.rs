@@ -14,6 +14,7 @@ use std::time::Instant;
 
 pub const MAX_PLY: usize = 128;
 const INF: i32 = 32_000;
+const NO_EVAL: i16 = i16::MIN;
 const HISTORY_MAX: i32 = 16_384;
 const CORR_SIZE: usize = 4_096;
 const CORR_MASK: usize = CORR_SIZE - 1;
@@ -663,7 +664,7 @@ impl Searcher {
         }
 
         if depth <= 0 {
-            return self.quiesce(board, tt, alpha, beta, ply);
+            return self.quiesce(board, tt, alpha, beta, ply, false);
         }
 
         self.nodes += 1;
@@ -690,7 +691,9 @@ impl Searcher {
         // Static eval with Pawn Correction History
         let raw_static = if in_check {
             -INF
-        } else if let Some(e) = tt_entry {
+        } else if let Some(e) = tt_entry
+            && e.static_eval != NO_EVAL
+        {
             e.static_eval as i32
         } else {
             self.raw_eval(board)
@@ -716,7 +719,7 @@ impl Searcher {
 
             // Razoring
             if depth <= 2 && static_eval + 240 * depth <= alpha {
-                let q = self.quiesce(board, tt, alpha, beta, ply);
+                let q = self.quiesce(board, tt, alpha, beta, ply, false);
                 if q <= alpha {
                     return q;
                 }
@@ -769,7 +772,8 @@ impl Searcher {
                     self.move_piece_stack[ply] = moved;
                     self.move_to_stack[ply] = cm.to_sq();
                     tt.prefetch(board.hash);
-                    let mut pc_score = -self.quiesce(board, tt, -pc_beta, -pc_beta + 1, ply + 1);
+                    let pc_in_check = board.in_check(board.side);
+                    let mut pc_score = -self.quiesce(board, tt, -pc_beta, -pc_beta + 1, ply + 1, pc_in_check);
                     if pc_score >= pc_beta {
                         pc_score = -self.negamax(
                             board,
@@ -1059,7 +1063,7 @@ impl Searcher {
                 board.hash,
                 best_move,
                 best_score,
-                if in_check { best_score } else { raw_static },
+                if in_check { NO_EVAL as i32 } else { raw_static },
                 depth,
                 bound,
                 ply,
@@ -1076,6 +1080,7 @@ impl Searcher {
         mut alpha: i32,
         beta: i32,
         ply: usize,
+        in_check: bool,
     ) -> i32 {
         if ply > self.seldepth {
             self.seldepth = ply;
@@ -1090,7 +1095,9 @@ impl Searcher {
         let mut tt_eval = None;
         if let Some(entry) = tt.probe(board.hash) {
             tt_move = entry.best_move;
-            tt_eval = Some(entry.static_eval as i32);
+            if entry.static_eval != NO_EVAL {
+                tt_eval = Some(entry.static_eval as i32);
+            }
             if !is_pv {
                 let tt_score = score_from_tt(entry.score as i32, ply);
                 match entry.bound {
@@ -1102,21 +1109,31 @@ impl Searcher {
             }
         }
 
-        let raw_eval = tt_eval.unwrap_or_else(|| self.raw_eval(board));
-        let stand_pat = raw_eval;
         if ply >= MAX_PLY - 1 {
-            return stand_pat;
-        }
-        if stand_pat >= beta {
-            return stand_pat;
-        }
-        let orig_alpha = alpha;
-        if stand_pat > alpha {
-            alpha = stand_pat;
+            return if in_check { 0 } else { self.raw_eval(board) };
         }
 
+        let orig_alpha = alpha;
+        let (raw_eval, stand_pat, mut best_score) = if in_check {
+            (NO_EVAL as i32, -INF, -INF)
+        } else {
+            let re = tt_eval.unwrap_or_else(|| self.raw_eval(board));
+            if re >= beta {
+                return re;
+            }
+            if re > alpha {
+                alpha = re;
+            }
+            (re, re, re)
+        };
+
         let mut list = MoveList::new();
-        generate_tactical(board, &mut list);
+        if in_check {
+            generate_all(board, &mut list);
+        } else {
+            generate_tactical(board, &mut list);
+        }
+
         let mut scores = [0i32; 256];
         for i in 0..list.len {
             let m = list.moves[i];
@@ -1124,24 +1141,26 @@ impl Searcher {
                 scores[i] = 2_000_000;
             } else if m.is_promotion() {
                 scores[i] = 1_000_000;
-            } else {
+            } else if m.is_capture() {
                 let victim = if m.is_ep() {
                     Piece::Pawn
                 } else {
                     board.mailbox[m.to_sq()]
                 };
                 let attacker = board.mailbox[m.from_sq()];
-                scores[i] = SEE_VAL[victim.index()] * 10 - SEE_VAL[attacker.index()];
+                scores[i] = 500_000 + SEE_VAL[victim.index()] * 10 - SEE_VAL[attacker.index()];
+            } else {
+                scores[i] = self.history[board.side.index()][m.from_sq()][m.to_sq()];
             }
         }
 
-        let mut best_score = stand_pat;
         let mut best_move = Move::NULL;
+        let mut legal_count = 0usize;
 
         for i in 0..list.len {
             let m = Self::pick_next(&mut list, &mut scores, i);
 
-            if !m.is_promotion() {
+            if !in_check && !m.is_promotion() {
                 let victim_val = if m.is_ep() {
                     SEE_VAL[Piece::Pawn.index()]
                 } else {
@@ -1153,13 +1172,22 @@ impl Searcher {
                 if !see_ge(board, m, 0) {
                     continue;
                 }
+            } else if in_check
+                && legal_count > 0
+                && best_score > -MATE_THRESHOLD
+                && !m.is_tactical()
+                && !see_ge(board, m, -100)
+            {
+                continue;
             }
 
             if !self.make_search_move(board, m) {
                 continue;
             }
+            legal_count += 1;
             tt.prefetch(board.hash);
-            let score = -self.quiesce(board, tt, -beta, -alpha, ply + 1);
+            let child_in_check = board.in_check(board.side);
+            let score = -self.quiesce(board, tt, -beta, -alpha, ply + 1, child_in_check);
             self.unmake_search_move(board, m);
 
             if self.stop_flag {
@@ -1175,6 +1203,10 @@ impl Searcher {
                     }
                 }
             }
+        }
+
+        if in_check && legal_count == 0 {
+            return -MATE_SCORE + ply as i32;
         }
 
         let bound = if best_score >= beta {
