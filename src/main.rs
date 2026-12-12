@@ -150,6 +150,42 @@ fn main() {
                 );
                 return;
             }
+            #[cfg(feature = "nnue")]
+            "pack-data" => {
+                let mut data: Vec<String> = Vec::new();
+                let mut out = "gen3_packed.bin".to_string();
+                let mut threads = 16usize;
+                let mut max_samples = 0usize;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--data" if i + 1 < args.len() => {
+                            data.push(args[i + 1].clone());
+                            i += 1;
+                        }
+                        "--out" if i + 1 < args.len() => {
+                            out = args[i + 1].clone();
+                            i += 1;
+                        }
+                        "--threads" if i + 1 < args.len() => {
+                            threads = args[i + 1].parse().unwrap_or(threads);
+                            i += 1;
+                        }
+                        "--max-samples" if i + 1 < args.len() => {
+                            max_samples = args[i + 1].parse().unwrap_or(max_samples);
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if data.is_empty() {
+                    eprintln!("Usage: spike pack-data --data <f1> [--data <f2>] --out gen3.bin --threads 24");
+                    std::process::exit(1);
+                }
+                trainer::run_pack_data(&data, &out, threads, max_samples);
+                return;
+            }
             "build-book" => {
                 let mut side = "both".to_string();
                 let mut out = "nets/fortress.book".to_string();

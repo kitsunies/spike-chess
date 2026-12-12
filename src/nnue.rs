@@ -15,8 +15,13 @@ use crate::types::{Color, Move, Piece, pop_lsb};
 use std::sync::{Arc, OnceLock, RwLock};
 
 pub const BASE_INPUT_SIZE: usize = 768;
+#[cfg(feature = "hidden-1024")]
+pub const HIDDEN_SIZE: usize = 1024;
+#[cfg(all(not(feature = "hidden-1024"), feature = "hidden-768"))]
+pub const HIDDEN_SIZE: usize = 768;
+#[cfg(all(not(feature = "hidden-1024"), not(feature = "hidden-768")))]
 pub const HIDDEN_SIZE: usize = 512;
-pub const MAX_KING_BUCKETS: usize = 4;
+pub const MAX_KING_BUCKETS: usize = 8;
 pub const OUTPUT_BUCKETS: usize = 8;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
@@ -31,11 +36,15 @@ pub const LEGACY_PAYLOAD_BYTES: usize =
     (BASE_INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (2 * HIDDEN_SIZE + 1)) * 2;
 
 /// Map a perspective-relative king square (after horizontal mirroring onto files a..d)
-/// to one of 4 king buckets:
-///   0: back-rank flank (a1,b1,a2,b2 — kingside/queenside castled shelter)
-///   1: back-rank center (c1,d1,c2,d2 — uncastled / central king)
-///   2: ranks 3..4 (mid-board king)
-///   3: ranks 5..8 (advanced endgame king)
+/// to a king bucket (supports `king_buckets` in {1, 4, 8}):
+/// - `kb=4`:
+///   0: back-rank flank (a1,b1,a2,b2), 1: back-rank center (c1,d1,c2,d2),
+///   2: ranks 3..4, 3: ranks 5..8
+/// - `kb=8`:
+///   0: a1,b1 (castled corner), 1: c1,d1 (back-rank center),
+///   2: a2,b2 (luft flank),     3: c2,d2 (rank-2 center),
+///   4: a3..b4 (mid flank),     5: c3..d4 (mid center),
+///   6: ranks 5..6,             7: ranks 7..8
 #[inline(always)]
 pub fn king_bucket_and_mirror(perspective: usize, king_sq: usize, king_buckets: usize) -> (usize, usize) {
     if king_buckets <= 1 {
@@ -46,7 +55,19 @@ pub fn king_bucket_and_mirror(perspective: usize, king_sq: usize, king_buckets: 
     let rank = rel_sq >> 3;
     let mirror = if file >= 4 { 7 } else { 0 };
     let mfile = file ^ mirror; // 0..3
-    let bucket = if rank <= 1 {
+    let bucket = if king_buckets >= 8 {
+        if rank == 0 {
+            if mfile <= 1 { 0 } else { 1 }
+        } else if rank == 1 {
+            if mfile <= 1 { 2 } else { 3 }
+        } else if rank <= 3 {
+            if mfile <= 1 { 4 } else { 5 }
+        } else if rank <= 5 {
+            6
+        } else {
+            7
+        }
+    } else if rank <= 1 {
         if mfile <= 1 { 0 } else { 1 }
     } else if rank <= 3 {
         2
@@ -118,9 +139,12 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Arc<NnueNetwork>, String> {
         let kb = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
         let hid = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         let ob = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-        if hid != HIDDEN_SIZE || ob != OUTPUT_BUCKETS || (kb != 1 && kb != 4) {
+        if hid != HIDDEN_SIZE
+            || ob != OUTPUT_BUCKETS
+            || (kb != 1 && kb != 4 && kb != 8)
+        {
             return Err(format!(
-                "Unsupported SPK2 dims: kb={kb}, hidden={hid}, out_buckets={ob}"
+                "Unsupported SPK2 dims: kb={kb}, hidden={hid}, out_buckets={ob} (compiled hidden={HIDDEN_SIZE})"
             ));
         }
         (kb, SPK2_HEADER_BYTES)

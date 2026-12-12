@@ -9,6 +9,8 @@ default = []
 nnue = []
 embed-nnue = ["nnue"]
 embed-book = []
+hidden-768 = []
+hidden-1024 = []
 
 [profile.release]
 opt-level = 3

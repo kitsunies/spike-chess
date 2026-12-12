@@ -11,7 +11,7 @@ use crate::nnue::{
 };
 use crate::types::{Color, pop_lsb};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::time::Instant;
 
 const MAX_ACTIVE: usize = 32;
@@ -329,7 +329,13 @@ pub fn run_train(
     king_buckets: usize,
     max_samples: usize,
 ) {
-    let kb = if king_buckets >= 4 { 4 } else { 1 };
+    let kb = if king_buckets >= 8 {
+        8
+    } else if king_buckets >= 4 {
+        4
+    } else {
+        1
+    };
     let input_size = kb * BASE_INPUT_SIZE;
     let t0 = Instant::now();
     println!(
@@ -521,5 +527,142 @@ pub fn run_train(
     println!(
         "Training complete in {:.1}s | best_val_mse={best_val:.6} -> {out_path}",
         t0.elapsed().as_secs_f64()
+    );
+}
+
+const SPKD_MAGIC: &[u8; 4] = b"SPKD";
+const SPKD_RECORD_BYTES: usize = 72;
+
+fn pack_line(line: &str) -> Option<[u8; SPKD_RECORD_BYTES]> {
+    let mut parts = line.split('|');
+    let fen = parts.next()?.trim();
+    let cp_f: f32 = parts.next()?.trim().parse().ok()?;
+    let wdl_f: f32 = parts.next()?.trim().parse().ok()?;
+
+    let board = Board::from_fen(fen).ok()?;
+    let mut rec = [0u8; SPKD_RECORD_BYTES];
+    rec[32..64].fill(255u8);
+
+    let mut n = 0usize;
+    for c in 0..2 {
+        for p in 0..6 {
+            let mut bb = board.pieces[p] & board.colors[c];
+            while bb != 0 && n < 32 {
+                let sq = pop_lsb(&mut bb) as u8;
+                rec[n] = sq;
+                rec[32 + n] = (c * 6 + p) as u8;
+                n += 1;
+            }
+        }
+    }
+    if n < 2 {
+        return None;
+    }
+
+    let wdl_x2 = if wdl_f >= 0.75 {
+        2u8
+    } else if wdl_f <= 0.25 {
+        0u8
+    } else {
+        1u8
+    };
+    let cp_i16 = cp_f.round().clamp(-30000.0, 30000.0) as i16;
+
+    rec[64] = n as u8;
+    rec[65] = board.side.index() as u8;
+    rec[66] = board.king_sq(Color::White) as u8;
+    rec[67] = board.king_sq(Color::Black) as u8;
+    rec[68] = wdl_x2;
+    rec[69] = 0;
+    rec[70..72].copy_from_slice(&cp_i16.to_le_bytes());
+    Some(rec)
+}
+
+/// Stream-pack text datagen FEN files into architecture-independent 72-byte `SPKD` v1 binary records
+/// for ultra-fast GPU training on Colab / Kaggle (supports kb=1/4/8, hidden=512/768/1024, any WDL).
+pub fn run_pack_data(data_paths: &[String], out_path: &str, threads: usize, max_samples: usize) {
+    let t0 = Instant::now();
+    if let Some(parent) = std::path::Path::new(out_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).expect("failed to create output directory");
+    }
+    let file = File::create(out_path).unwrap_or_else(|e| panic!("Cannot create {out_path}: {e}"));
+    let mut writer = BufWriter::with_capacity(8 << 20, file);
+
+    // Reserve 16-byte header
+    let mut hdr = [0u8; 16];
+    hdr[0..4].copy_from_slice(SPKD_MAGIC);
+    hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+    hdr[6..8].copy_from_slice(&(SPKD_RECORD_BYTES as u16).to_le_bytes());
+    writer.write_all(&hdr).expect("write SPKD header");
+
+    let mut total_written: u64 = 0;
+    let mut buf_lines: Vec<String> = Vec::with_capacity(500_000);
+    let threads = threads.max(1);
+
+    let flush_chunk = |lines: &mut Vec<String>,
+                       writer: &mut BufWriter<File>,
+                       total_written: &mut u64| {
+        if lines.is_empty() {
+            return;
+        }
+        let chunk_sz = (lines.len() + threads - 1) / threads;
+        let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for ch in lines.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(ch.len() * SPKD_RECORD_BYTES);
+                    for l in ch {
+                        if let Some(rec) = pack_line(l) {
+                            out.extend_from_slice(&rec);
+                        }
+                    }
+                    out
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for p in parts {
+            *total_written += (p.len() / SPKD_RECORD_BYTES) as u64;
+            writer.write_all(&p).expect("write SPKD records");
+        }
+        lines.clear();
+    };
+
+    for path in data_paths {
+        let f = File::open(path).unwrap_or_else(|e| panic!("Cannot open {path}: {e}"));
+        let br = BufReader::with_capacity(4 << 20, f);
+        for line in br.lines() {
+            if let Ok(l) = line
+                && !l.is_empty()
+            {
+                buf_lines.push(l);
+                if buf_lines.len() >= 500_000 {
+                    flush_chunk(&mut buf_lines, &mut writer, &mut total_written);
+                    if max_samples > 0 && total_written as usize >= max_samples {
+                        break;
+                    }
+                }
+            }
+        }
+        if max_samples > 0 && total_written as usize >= max_samples {
+            break;
+        }
+    }
+    flush_chunk(&mut buf_lines, &mut writer, &mut total_written);
+
+    writer.flush().expect("flush SPKD");
+    let mut file = writer.into_inner().expect("unwrap SPKD file");
+    file.seek(SeekFrom::Start(8)).expect("seek SPKD count");
+    file.write_all(&total_written.to_le_bytes())
+        .expect("patch SPKD count");
+    file.flush().expect("final flush SPKD");
+
+    let mb = (16 + total_written * SPKD_RECORD_BYTES as u64) as f64 / (1024.0 * 1024.0);
+    println!(
+        "Packed {total_written} SPKD records ({mb:.1} MiB) in {:.2}s ({:.0} pos/s) -> {out_path}",
+        t0.elapsed().as_secs_f64(),
+        total_written as f64 / t0.elapsed().as_secs_f64().max(1e-6)
     );
 }
