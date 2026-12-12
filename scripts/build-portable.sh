@@ -6,7 +6,7 @@ cd "$ROOT"
 
 DIST_DIR="$ROOT/dist"
 PGO_BASE="$ROOT/pgo-data/portable"
-CARGO_FEATURES="${SPIKE_FEATURES:---features nnue}"
+CARGO_FEATURES="${SPIKE_FEATURES:---features embed-nnue,embed-book}"
 BENCH_DEPTH="${SPIKE_PGO_BENCH_DEPTH:-10}"
 
 find_llvm_profdata() {

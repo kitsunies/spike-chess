@@ -951,21 +951,25 @@ impl Searcher {
                 score = -self.negamax(board, tt, new_depth, ply + 1, -beta, -alpha, true, m);
             } else {
                 let mut r = 0;
-                if depth >= 3 && legal_count >= 3 && is_quiet && !in_check && !gives_check {
-                    r = lmr_reduction(depth, legal_count);
-                    if is_pv {
-                        r -= 1;
+                if depth >= 3 && legal_count >= 3 && !in_check && !gives_check {
+                    if is_quiet {
+                        r = lmr_reduction(depth, legal_count);
+                        if is_pv {
+                            r -= 1;
+                        }
+                        if improving {
+                            r -= 1;
+                        }
+                        if scores[i] >= 800_000 {
+                            r -= 1;
+                        }
+                        let hist = self.history[board.side.flip().index()][m.from_sq()][m.to_sq()]
+                            + self.get_conthist(ply, attacker, m.to_sq());
+                        r -= (hist / 5000).clamp(-2, 2);
+                        r = r.clamp(0, new_depth.saturating_sub(1));
+                    } else if !m.is_promotion() && scores[i] < 0 {
+                        r = (lmr_reduction(depth, legal_count) / 2).clamp(1, new_depth.saturating_sub(1));
                     }
-                    if improving {
-                        r -= 1;
-                    }
-                    if scores[i] >= 800_000 {
-                        r -= 1;
-                    }
-                    let hist = self.history[board.side.flip().index()][m.from_sq()][m.to_sq()]
-                        + self.get_conthist(ply, attacker, m.to_sq());
-                    r -= (hist / 5000).clamp(-2, 2);
-                    r = r.clamp(0, new_depth.saturating_sub(1));
                 }
 
                 score = -self.negamax(
