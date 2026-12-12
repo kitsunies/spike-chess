@@ -938,8 +938,8 @@ impl Searcher {
             }
         }
 
-        // Internal Iterative Reductions (never cancel check extension)
-        if depth >= 4 && !in_check && tt_move.is_null() && excluded.is_null() {
+        // Internal Iterative Reductions
+        if depth >= 4 && tt_move.is_null() && excluded.is_null() {
             depth -= 1;
         }
 
@@ -1000,7 +1000,7 @@ impl Searcher {
             // Singular Extensions (+ Multi-Cut + Double/Negative Extensions)
             let mut ext = 0;
             if !is_root
-                && depth >= 6
+                && depth >= 8
                 && m == tt_move
                 && excluded.is_null()
                 && let Some(e) = tt_entry
