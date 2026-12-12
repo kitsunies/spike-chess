@@ -96,6 +96,8 @@ pub struct Searcher {
     pv_table: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
     eval_stack: [i32; MAX_PLY],
+    double_exts: [u8; MAX_PLY],
+    nmp_min_ply: usize,
     move_piece_stack: [Piece; MAX_PLY],
     move_to_stack: [usize; MAX_PLY],
     excluded_move: [Move; MAX_PLY],
@@ -130,6 +132,8 @@ impl Searcher {
             pv_table: [[Move::NULL; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
             eval_stack: [0; MAX_PLY],
+            double_exts: [0; MAX_PLY],
+            nmp_min_ply: 0,
             move_piece_stack: [Piece::None; MAX_PLY],
             move_to_stack: [0; MAX_PLY],
             excluded_move: [Move::NULL; MAX_PLY],
@@ -500,6 +504,8 @@ impl Searcher {
         self.killers = [[Move::NULL; 2]; MAX_PLY];
         self.excluded_move = [Move::NULL; MAX_PLY];
         self.move_piece_stack = [Piece::None; MAX_PLY];
+        self.double_exts = [0; MAX_PLY];
+        self.nmp_min_ply = 0;
         self.root_move_nodes.fill(0);
         #[cfg(feature = "nnue")]
         self.nnue.refresh(board);
@@ -770,7 +776,15 @@ impl Searcher {
         };
 
         self.eval_stack[ply] = static_eval;
-        let improving = !in_check && ply >= 2 && static_eval > self.eval_stack[ply - 2];
+        if ply > 0 {
+            self.double_exts[ply] = self.double_exts[ply - 1];
+        } else {
+            self.double_exts[0] = 0;
+        }
+        let improving = !in_check
+            && ply >= 2
+            && self.eval_stack[ply - 2] != -INF
+            && static_eval > self.eval_stack[ply - 2];
 
         // 2. Non-PV Pruning Heuristics
         if !is_pv && !in_check && excluded.is_null() {
@@ -790,20 +804,26 @@ impl Searcher {
                 }
             }
 
-            // Null Move Pruning
+            // Null Move Pruning (skip if TT upper bound < beta; verify at depth >= 14)
+            let tt_allows_nmp = tt_entry.is_none_or(|e| {
+                !(e.bound == BOUND_UPPER && score_from_tt(e.score as i32, ply) < beta)
+            });
             if can_null
+                && tt_allows_nmp
                 && depth >= 3
+                && ply >= self.nmp_min_ply
                 && static_eval >= beta
                 && board.has_non_pawn_material(board.side)
             {
                 let r = 3 + depth / 3 + ((static_eval - beta) / 200).min(3);
+                let nmp_depth = (depth - 1 - r).max(0);
                 self.move_piece_stack[ply] = Piece::None;
                 board.make_null_move();
                 tt.prefetch(board.hash);
                 let score = -self.negamax(
                     board,
                     tt,
-                    (depth - 1 - r).max(0),
+                    nmp_depth,
                     ply + 1,
                     -beta,
                     -beta + 1,
@@ -816,7 +836,28 @@ impl Searcher {
                     return 0;
                 }
                 if score >= beta {
-                    return if score >= MATE_THRESHOLD { beta } else { score };
+                    let ret = if score >= MATE_THRESHOLD { beta } else { score };
+                    if depth < 14 || self.nmp_min_ply > 0 {
+                        return ret;
+                    }
+                    self.nmp_min_ply = ply + (3 * nmp_depth as usize) / 4;
+                    let v = self.negamax(
+                        board,
+                        tt,
+                        nmp_depth,
+                        ply,
+                        beta - 1,
+                        beta,
+                        false,
+                        prev_move,
+                    );
+                    self.nmp_min_ply = 0;
+                    if self.stop_flag {
+                        return 0;
+                    }
+                    if v >= beta {
+                        return ret;
+                    }
                 }
             }
 
@@ -913,6 +954,9 @@ impl Searcher {
                     if depth <= 5 && scores[i] < 800_000 && !see_ge(board, m, -60 * depth) {
                         continue;
                     }
+                    if !is_pv && depth <= 4 && scores[i] < -2048 * depth {
+                        continue;
+                    }
                 } else if depth <= 5 && !m.is_promotion() && !see_ge(board, m, -100 * depth) {
                     continue;
                 }
@@ -949,8 +993,9 @@ impl Searcher {
                     }
                     if s_score < s_beta {
                         ext = 1;
-                        if !is_pv && s_score < s_beta - 25 {
+                        if !is_pv && s_score < s_beta - 25 && self.double_exts[ply] < 6 {
                             ext = 2;
+                            self.double_exts[ply] += 1;
                         }
                     } else if s_beta >= beta {
                         // Multi-cut: multiple moves beat beta
@@ -1014,10 +1059,13 @@ impl Searcher {
                 );
 
                 if score > alpha && r > 0 {
+                    let do_deeper = score > best_score + 40 + 2 * new_depth;
+                    let do_shallower = score < best_score + new_depth;
+                    let research_depth = (new_depth + do_deeper as i32 - do_shallower as i32).max(1);
                     score = -self.negamax(
                         board,
                         tt,
-                        new_depth,
+                        research_depth,
                         ply + 1,
                         -alpha - 1,
                         -alpha,
@@ -1059,7 +1107,7 @@ impl Searcher {
                     }
 
                     if alpha >= beta {
-                        let bonus = (depth * depth * 16).min(1600);
+                        let bonus = (300 * depth - 250).clamp(0, 2400);
                         if is_quiet {
                             if ply < MAX_PLY && self.killers[ply][0] != m {
                                 self.killers[ply][1] = self.killers[ply][0];
