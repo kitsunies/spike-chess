@@ -15,6 +15,7 @@ pub struct UndoState {
     pub hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_hash: [u64; 2],
+    pub minor_hash: u64,
 }
 
 #[derive(Clone)]
@@ -30,6 +31,7 @@ pub struct Board {
     pub hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_hash: [u64; 2],
+    pub minor_hash: u64,
     pub history: Vec<UndoState>,
 }
 
@@ -51,6 +53,7 @@ impl Board {
             hash: 0,
             pawn_hash: 0,
             non_pawn_hash: [0; 2],
+            minor_hash: 0,
             history: Vec::with_capacity(512),
         };
 
@@ -128,6 +131,7 @@ impl Board {
         b.hash = b.compute_hash();
         b.pawn_hash = b.compute_pawn_hash();
         b.non_pawn_hash = b.compute_non_pawn_hashes();
+        b.minor_hash = b.compute_minor_hash();
         Ok(b)
     }
 
@@ -292,6 +296,27 @@ impl Board {
         h
     }
 
+    pub fn compute_minor_hash(&self) -> u64 {
+        let z = zobrist::keys();
+        let mut h = 0u64;
+        for c in 0..2 {
+            for p in [Piece::Knight.index(), Piece::Bishop.index(), Piece::King.index()] {
+                let mut bb = self.pieces[p] & self.colors[c];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    bb &= bb - 1;
+                    h ^= z.piece[c][p][sq];
+                }
+            }
+        }
+        h
+    }
+
+    #[inline(always)]
+    fn is_minor_or_king(p: Piece) -> bool {
+        matches!(p, Piece::Knight | Piece::Bishop | Piece::King)
+    }
+
     /// True if `sq` is attacked by any piece of `by_color`.
     #[inline(always)]
     pub fn is_sq_attacked(&self, sq: usize, by_color: Color) -> bool {
@@ -360,11 +385,13 @@ impl Board {
             hash: self.hash,
             pawn_hash: self.pawn_hash,
             non_pawn_hash: self.non_pawn_hash,
+            minor_hash: self.minor_hash,
         });
 
         let mut h = self.hash;
         let mut ph = self.pawn_hash;
         let mut nph = self.non_pawn_hash;
+        let mut mh = self.minor_hash;
         if self.ep_sq < 64 {
             h ^= z.ep_file[(self.ep_sq & 7) as usize];
             self.ep_sq = 64;
@@ -391,6 +418,9 @@ impl Board {
                 ph ^= k;
             } else {
                 nph[them_i] ^= k;
+                if Self::is_minor_or_king(captured) {
+                    mh ^= k;
+                }
             }
         }
 
@@ -403,6 +433,9 @@ impl Board {
             h ^= pk ^ prk;
             ph ^= pk;
             nph[us_i] ^= prk;
+            if Self::is_minor_or_king(promo) {
+                mh ^= prk;
+            }
         } else {
             self.move_piece(us, moved, from, to);
             let kf = z.piece[us_i][moved.index()][from];
@@ -412,6 +445,9 @@ impl Board {
                 ph ^= kf ^ kt;
             } else {
                 nph[us_i] ^= kf ^ kt;
+                if Self::is_minor_or_king(moved) {
+                    mh ^= kf ^ kt;
+                }
             }
 
             match flags {
@@ -446,6 +482,7 @@ impl Board {
         self.hash = h;
         self.pawn_hash = ph;
         self.non_pawn_hash = nph;
+        self.minor_hash = mh;
 
         if us == Color::Black {
             self.fullmove += 1;
@@ -506,6 +543,7 @@ impl Board {
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
         self.non_pawn_hash = undo.non_pawn_hash;
+        self.minor_hash = undo.minor_hash;
     }
 
     #[inline]
@@ -519,6 +557,7 @@ impl Board {
             hash: self.hash,
             pawn_hash: self.pawn_hash,
             non_pawn_hash: self.non_pawn_hash,
+            minor_hash: self.minor_hash,
         });
         if self.ep_sq < 64 {
             self.hash ^= z.ep_file[(self.ep_sq & 7) as usize];
@@ -539,6 +578,7 @@ impl Board {
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
         self.non_pawn_hash = undo.non_pawn_hash;
+        self.minor_hash = undo.minor_hash;
     }
 
     #[inline]
