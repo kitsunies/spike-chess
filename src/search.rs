@@ -242,17 +242,20 @@ impl Searcher {
     #[inline(always)]
     fn make_search_move(&mut self, board: &mut Board, m: Move) -> bool {
         #[cfg(feature = "nnue")]
-        let active = self.nnue.is_active();
-        #[cfg(feature = "nnue")]
-        if active {
-            self.nnue.push_move(board, m);
-        }
+        let (moved, captured) = (
+            board.mailbox[m.from_sq()],
+            if m.is_ep() {
+                Piece::Pawn
+            } else {
+                board.mailbox[m.to_sq()]
+            },
+        );
         if !board.make_move(m) {
-            #[cfg(feature = "nnue")]
-            if active {
-                self.nnue.pop_move();
-            }
             return false;
+        }
+        #[cfg(feature = "nnue")]
+        if self.nnue.is_active() {
+            self.nnue.push_after_move(board, m, moved, captured);
         }
         true
     }
@@ -288,11 +291,21 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn draw_score(&self, ply: usize) -> i32 {
-        if ply % 2 == 0 {
-            -self.contempt
-        } else {
+    fn draw_score(&self, board: &Board, ply: usize) -> i32 {
+        // Dynamic contempt: aggressive anti-draw in opening/middlegame (punishes weaker/ML bots),
+        // tapering cleanly to 0 in late endgames (prevents over-pressing into losses vs strong C++ engines!)
+        let pieces = board.occ().count_ones() as i32;
+        let scaled_contempt = if pieces <= 10 {
+            0
+        } else if pieces >= 22 {
             self.contempt
+        } else {
+            (self.contempt * (pieces - 10)) / 12
+        };
+        if ply % 2 == 0 {
+            -scaled_contempt
+        } else {
+            scaled_contempt
         }
     }
 
@@ -576,7 +589,10 @@ impl Searcher {
                     scale *= 0.85;
                 }
                 if score_drop >= 35 {
-                    scale *= 1.35;
+                    scale *= 1.45;
+                }
+                if score_drop >= 80 {
+                    scale *= 1.45;
                 }
                 let dyn_soft = ((self.limits.soft_time_ms as f64 * scale) as u128)
                     .min(self.limits.hard_time_ms);
@@ -628,7 +644,7 @@ impl Searcher {
 
         if !is_root {
             if board.is_draw(ply) {
-                return self.draw_score(ply);
+                return self.draw_score(board, ply);
             }
             let r_alpha = alpha.max(-MATE_SCORE + ply as i32);
             let r_beta = beta.min(MATE_SCORE - ply as i32 - 1);
@@ -1016,7 +1032,7 @@ impl Searcher {
             } else if in_check {
                 -MATE_SCORE + ply as i32
             } else {
-                self.draw_score(ply)
+                self.draw_score(board, ply)
             };
         }
 

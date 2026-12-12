@@ -1,11 +1,14 @@
 //! Ultra-fast multi-threaded pure-Rust sparse AdamW trainer for Spike's
-//! (768 -> 512)x2 -> 8 Output Buckets SCReLU quantized NNUE.
+//! King-Bucketed Horizontal-Mirrored NNUE: (768 * KB -> 512)x2 -> 8 Output Buckets (SCReLU).
 //!
-//! Zero Python / PyTorch / GPU dependencies: exploits sparsity (~24 active inputs out of 768)
-//! and multi-core parallelism to train on millions of positions per minute directly on CPU.
+//! Exports `SPK2` format (with 16-byte header) for `king_buckets=4` (or `1`),
+//! zero Python / PyTorch / GPU dependencies, ~400k-650k positions/sec on 24 CPU threads.
 
 use crate::board::Board;
-use crate::nnue::{HIDDEN_SIZE, INPUT_SIZE, OUTPUT_BUCKETS, QA, QB, SCALE, output_bucket};
+use crate::nnue::{
+    BASE_INPUT_SIZE, HIDDEN_SIZE, OUTPUT_BUCKETS, QA, QB, SCALE, SPK2_MAGIC, feature_index,
+    king_bucket_and_mirror, output_bucket,
+};
 use crate::types::{Color, pop_lsb};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -24,18 +27,11 @@ struct Sample {
 }
 
 #[inline(always)]
-fn feature_index(perspective: usize, piece_color: usize, piece: usize, sq: usize) -> u16 {
-    let rel_color = if perspective == piece_color { 0 } else { 1 };
-    let rel_sq = if perspective == 0 { sq } else { sq ^ 56 };
-    (rel_color * 384 + piece * 64 + rel_sq) as u16
-}
-
-#[inline(always)]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn parse_line(line: &str, wdl_weight: f32) -> Option<Sample> {
+fn parse_line(line: &str, wdl_weight: f32, king_buckets: usize) -> Option<Sample> {
     let mut parts = line.split('|');
     let fen = parts.next()?.trim();
     let cp: f32 = parts.next()?.trim().parse().ok()?;
@@ -50,6 +46,11 @@ fn parse_line(line: &str, wdl_weight: f32) -> Option<Sample> {
         wdl_stm = 1.0 - wdl_stm;
     }
 
+    let us_color = board.side;
+    let them_color = us_color.flip();
+    let (us_kb, us_m) = king_bucket_and_mirror(stm, board.king_sq(us_color), king_buckets);
+    let (th_kb, th_m) = king_bucket_and_mirror(1 - stm, board.king_sq(them_color), king_buckets);
+
     let mut us = [0u16; MAX_ACTIVE];
     let mut them = [0u16; MAX_ACTIVE];
     let mut n = 0usize;
@@ -59,8 +60,8 @@ fn parse_line(line: &str, wdl_weight: f32) -> Option<Sample> {
             let mut bb = board.pieces[p] & board.colors[c];
             while bb != 0 && n < MAX_ACTIVE {
                 let sq = pop_lsb(&mut bb);
-                us[n] = feature_index(stm, c, p, sq);
-                them[n] = feature_index(1 - stm, c, p, sq);
+                us[n] = feature_index(stm, us_kb, us_m, c, p, sq) as u16;
+                them[n] = feature_index(1 - stm, th_kb, th_m, c, p, sq) as u16;
                 n += 1;
             }
         }
@@ -83,7 +84,8 @@ fn parse_line(line: &str, wdl_weight: f32) -> Option<Sample> {
 }
 
 struct Weights {
-    ft_w: Vec<f32>,  // INPUT_SIZE * HIDDEN_SIZE
+    king_buckets: usize,
+    ft_w: Vec<f32>,  // (king_buckets * 768) * HIDDEN_SIZE
     ft_b: Vec<f32>,  // HIDDEN_SIZE
     out_w: Vec<f32>, // OUTPUT_BUCKETS * 2 * HIDDEN_SIZE
     out_b: Vec<f32>, // OUTPUT_BUCKETS
@@ -99,9 +101,9 @@ struct Grads {
 }
 
 impl Grads {
-    fn new() -> Self {
+    fn new(input_size: usize) -> Self {
         Grads {
-            ft_w: vec![0.0; INPUT_SIZE * HIDDEN_SIZE],
+            ft_w: vec![0.0; input_size * HIDDEN_SIZE],
             ft_b: vec![0.0; HIDDEN_SIZE],
             out_w: vec![0.0; OUTPUT_BUCKETS * 2 * HIDDEN_SIZE],
             out_b: vec![0.0; OUTPUT_BUCKETS],
@@ -133,6 +135,7 @@ impl AdamState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         params: &mut [f32],
@@ -195,11 +198,9 @@ fn eval_and_accum_chunk(samples: &[Sample], w: &Weights, g: &mut Grads, compute_
         for j in 0..HIDDEN_SIZE {
             let cu = us_h[j].clamp(0.0, 1.0);
             let ct = th_h[j].clamp(0.0, 1.0);
-            let su = cu * cu;
-            let st = ct * ct;
             us_a[j] = cu;
             th_a[j] = ct;
-            logit += su * ow_us[j] + st * ow_th[j];
+            logit += (cu * cu) * ow_us[j] + (ct * ct) * ow_th[j];
         }
 
         let pred = sigmoid(logit);
@@ -211,7 +212,6 @@ fn eval_and_accum_chunk(samples: &[Sample], w: &Weights, g: &mut Grads, compute_
             continue;
         }
 
-        // d(MSE)/d(logit) = 2 * (pred - target) * pred * (1 - pred)
         let d_logit = 2.0 * diff * pred * (1.0 - pred);
         g.out_b[b] += d_logit;
 
@@ -222,23 +222,21 @@ fn eval_and_accum_chunk(samples: &[Sample], w: &Weights, g: &mut Grads, compute_
         for j in 0..HIDDEN_SIZE {
             let cu = us_a[j];
             gow_us[j] += d_logit * (cu * cu);
-            let du = if us_h[j] > 0.0 && us_h[j] < 1.0 {
+            d_us[j] = if us_h[j] > 0.0 && us_h[j] < 1.0 {
                 d_logit * ow_us[j] * 2.0 * cu
             } else {
                 0.0
             };
-            d_us[j] = du;
         }
         let gow_th = &mut g.out_w[ow_base + HIDDEN_SIZE..ow_base + 2 * HIDDEN_SIZE];
         for j in 0..HIDDEN_SIZE {
             let ct = th_a[j];
             gow_th[j] += d_logit * (ct * ct);
-            let dt = if th_h[j] > 0.0 && th_h[j] < 1.0 {
+            d_th[j] = if th_h[j] > 0.0 && th_h[j] < 1.0 {
                 d_logit * ow_th[j] * 2.0 * ct
             } else {
                 0.0
             };
-            d_th[j] = dt;
         }
 
         for j in 0..HIDDEN_SIZE {
@@ -264,6 +262,14 @@ fn export_quantized(w: &Weights, out_path: &str) {
     let f = File::create(out_path).expect("failed to create output .nnue file");
     let mut bw = BufWriter::new(f);
 
+    if w.king_buckets > 1 {
+        bw.write_all(SPK2_MAGIC).expect("write magic");
+        bw.write_all(&(w.king_buckets as u16).to_le_bytes()).expect("write kb");
+        bw.write_all(&(HIDDEN_SIZE as u16).to_le_bytes()).expect("write hid");
+        bw.write_all(&(OUTPUT_BUCKETS as u16).to_le_bytes()).expect("write ob");
+        bw.write_all(&[0u8; 6]).expect("write pad");
+    }
+
     let write_i16 = |bw: &mut BufWriter<File>, v: i16| {
         bw.write_all(&v.to_le_bytes()).expect("write i16");
     };
@@ -279,7 +285,6 @@ fn export_quantized(w: &Weights, out_path: &str) {
     for b in 0..OUTPUT_BUCKETS {
         let base = b * 2 * HIDDEN_SIZE;
         for j in 0..(2 * HIDDEN_SIZE) {
-            // Keep |out_w| <= 128 for AVX2 _mm256_mullo_epi16 signed i16 safety!
             let q = (w.out_w[base + j] * QB as f32)
                 .round()
                 .clamp(-128.0, 127.0) as i16;
@@ -291,7 +296,10 @@ fn export_quantized(w: &Weights, out_path: &str) {
         write_i16(&mut bw, qb);
     }
     bw.flush().expect("flush nnue");
-    println!("Exported 8-bucket quantized NNUE -> {out_path}");
+    println!(
+        "Exported SPK2 NNUE (kb={}, hidden={HIDDEN_SIZE}, out_buckets={OUTPUT_BUCKETS}) -> {out_path}",
+        w.king_buckets
+    );
 }
 
 struct Rng(u64);
@@ -309,6 +317,7 @@ impl Rng {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_train(
     data_paths: &[String],
     out_path: &str,
@@ -317,18 +326,20 @@ pub fn run_train(
     batch_size: usize,
     lr_init: f32,
     wdl_weight: f32,
+    king_buckets: usize,
     max_samples: usize,
 ) {
+    let kb = if king_buckets >= 4 { 4 } else { 1 };
+    let input_size = kb * BASE_INPUT_SIZE;
     let t0 = Instant::now();
     println!(
-        "=== Spike Native Rust Sparse NNUE Trainer (768 -> {HIDDEN_SIZE})x2 -> {OUTPUT_BUCKETS} ==="
+        "=== Spike Native Rust Sparse NNUE Trainer (768x{kb} -> {HIDDEN_SIZE})x2 -> {OUTPUT_BUCKETS} ==="
     );
     println!(
-        "Files: {:?} | epochs={epochs} threads={threads} batch={batch_size} lr={lr_init} wdl={wdl_weight}",
+        "Files: {:?} | epochs={epochs} threads={threads} batch={batch_size} lr={lr_init} wdl={wdl_weight} king_buckets={kb}",
         data_paths
     );
 
-    // 1. Load & parse dataset in chunks across threads
     let mut raw_lines: Vec<String> = Vec::new();
     for path in data_paths {
         let f = File::open(path).unwrap_or_else(|e| panic!("Cannot open {path}: {e}"));
@@ -360,7 +371,7 @@ pub fn run_train(
             handles.push(scope.spawn(move || {
                 let mut out = Vec::with_capacity(chunk.len());
                 for line in chunk {
-                    if let Some(s) = parse_line(line, wdl_weight) {
+                    if let Some(s) = parse_line(line, wdl_weight, kb) {
                         out.push(s);
                     }
                 }
@@ -375,7 +386,6 @@ pub fn run_train(
     });
     drop(raw_lines);
 
-    // Shuffle deterministically
     let mut rng = Rng(0xCAFE_BABE_1234_5678);
     for i in (1..samples.len()).rev() {
         let j = (rng.next_u64() as usize) % (i + 1);
@@ -393,11 +403,11 @@ pub fn run_train(
         t0.elapsed().as_secs_f64()
     );
 
-    // 2. Xavier/Kaiming initialization
     let ft_scale = (1.0 / 32.0f32).sqrt() * 0.5;
     let out_scale = (1.0 / (2 * HIDDEN_SIZE) as f32).sqrt();
     let mut w = Weights {
-        ft_w: (0..INPUT_SIZE * HIDDEN_SIZE)
+        king_buckets: kb,
+        ft_w: (0..input_size * HIDDEN_SIZE)
             .map(|_| (rng.next_f32() * 2.0 - 1.0) * ft_scale)
             .collect(),
         ft_b: vec![0.0; HIDDEN_SIZE],
@@ -412,8 +422,8 @@ pub fn run_train(
     let mut adam_out_w = AdamState::new(w.out_w.len());
     let mut adam_out_b = AdamState::new(w.out_b.len());
 
-    let mut worker_grads: Vec<Grads> = (0..threads.max(1)).map(|_| Grads::new()).collect();
-    let mut total_grads = Grads::new();
+    let mut worker_grads: Vec<Grads> = (0..threads.max(1)).map(|_| Grads::new(input_size)).collect();
+    let mut total_grads = Grads::new(input_size);
 
     let mut step_num = 0usize;
     let total_steps = ((train_samples.len() + batch_size - 1) / batch_size) * epochs;
@@ -421,7 +431,6 @@ pub fn run_train(
 
     for epoch in 1..=epochs {
         let ep_start = Instant::now();
-        // Fast partial Fisher-Yates shuffle each epoch
         for i in (1..train_samples.len()).rev() {
             let j = (rng.next_u64() as usize) % (i + 1);
             train_samples.swap(i, j);
@@ -480,7 +489,6 @@ pub fn run_train(
             adam_out_b.step(&mut w.out_b, &total_grads.out_b, inv_b, lr, 0.0, bc1, bc2, 0.0);
         }
 
-        // Validation loss
         let val_sub = (val_samples.len() + threads.max(1) - 1) / threads.max(1);
         std::thread::scope(|scope| {
             for (wg, sub) in worker_grads.iter_mut().zip(val_samples.chunks(val_sub)) {

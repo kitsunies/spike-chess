@@ -87,6 +87,7 @@ fn main() {
                 let mut batch = 16384usize;
                 let mut lr = 0.002f32;
                 let mut wdl = 0.5f32;
+                let mut king_buckets = 4usize;
                 let mut max_samples = 0usize;
                 let mut i = 2;
                 while i < args.len() {
@@ -119,6 +120,10 @@ fn main() {
                             wdl = args[i + 1].parse().unwrap_or(wdl);
                             i += 1;
                         }
+                        "--king-buckets" if i + 1 < args.len() => {
+                            king_buckets = args[i + 1].parse().unwrap_or(king_buckets);
+                            i += 1;
+                        }
                         "--max-samples" if i + 1 < args.len() => {
                             max_samples = args[i + 1].parse().unwrap_or(max_samples);
                             i += 1;
@@ -128,10 +133,20 @@ fn main() {
                     i += 1;
                 }
                 if data.is_empty() {
-                    eprintln!("Usage: spike train --data <file1> [--data <file2>] --out spike.nnue --epochs 20 --threads 24");
+                    eprintln!("Usage: spike train --data <file1> [--data <file2>] --out spike.nnue --epochs 20 --threads 24 --king-buckets 4");
                     std::process::exit(1);
                 }
-                trainer::run_train(&data, &out, epochs, threads, batch, lr, wdl, max_samples);
+                trainer::run_train(
+                    &data,
+                    &out,
+                    epochs,
+                    threads,
+                    batch,
+                    lr,
+                    wdl,
+                    king_buckets,
+                    max_samples,
+                );
                 return;
             }
             _ => {}
