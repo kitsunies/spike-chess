@@ -1254,9 +1254,6 @@ impl Searcher {
         if self.check_limits() {
             return 0;
         }
-        if ply > 0 && board.is_draw(ply) {
-            return self.draw_score(board, ply);
-        }
         self.nodes += 1;
 
         let is_pv = beta - alpha > 1;
@@ -1311,12 +1308,7 @@ impl Searcher {
             if m == tt_move {
                 scores[i] = 2_000_000;
             } else if m.is_promotion() {
-                scores[i] = match m.promo_piece() {
-                    Piece::Queen => 1_500_000,
-                    Piece::Knight => 1_100_000,
-                    Piece::Rook => 400_000,
-                    _ => 300_000,
-                };
+                scores[i] = 1_000_000;
             } else if m.is_capture() {
                 let victim = if m.is_ep() {
                     Piece::Pawn
@@ -1357,12 +1349,9 @@ impl Searcher {
                 continue;
             }
 
-            let moved = board.mailbox[m.from_sq()];
             if !self.make_search_move(board, m) {
                 continue;
             }
-            self.move_piece_stack[ply] = moved;
-            self.move_to_stack[ply] = m.to_sq();
             legal_count += 1;
             tt.prefetch(board.hash);
             let child_in_check = board.in_check(board.side);
