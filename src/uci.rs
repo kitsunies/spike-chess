@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const ENGINE_NAME: &str = "Spike";
-pub const ENGINE_VERSION: &str = "0.5.0";
+pub const ENGINE_VERSION: &str = "0.6.0";
 
 const BENCH_FENS: &[&str] = &[
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -141,6 +141,7 @@ pub fn uci_loop() {
     let mut threads = 1usize;
 
     let mut searcher = Searcher::new(contempt);
+    let mut helpers: Vec<Searcher> = Vec::new();
     let stop_flag = Arc::new(AtomicBool::new(false));
     searcher.set_external_stop(stop_flag.clone());
 
@@ -178,6 +179,9 @@ pub fn uci_loop() {
             "ucinewgame" => {
                 tt.clear();
                 searcher.clear_heuristics();
+                for h in &mut helpers {
+                    h.clear_heuristics();
+                }
                 board = Board::startpos();
                 move_history_uci.clear();
                 game_seed = game_seed.wrapping_add(1);
@@ -350,7 +354,15 @@ pub fn uci_loop() {
                     limits.hard_time_ms = hard;
                 }
 
-                let res = search_smp(&mut searcher, &mut board, &tt, limits, threads, &stop_flag);
+                let res = search_smp(
+                    &mut searcher,
+                    &mut helpers,
+                    &mut board,
+                    &tt,
+                    limits,
+                    threads,
+                    &stop_flag,
+                );
                 println!("bestmove {}", res.best_move.to_uci());
                 let _ = stdout.flush();
             }

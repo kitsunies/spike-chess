@@ -1223,8 +1223,11 @@ impl Searcher {
 }
 
 /// Lazy SMP multi-threaded search sharing a single lock-free Transposition Table.
+/// Reuses persistent helper `Searcher` instances across moves to preserve warm history,
+/// continuation history, correction history, and Finny tables.
 pub fn search_smp(
     main_searcher: &mut Searcher,
+    helpers: &mut Vec<Searcher>,
     board: &mut Board,
     tt: &TranspositionTable,
     limits: SearchLimits,
@@ -1235,23 +1238,30 @@ pub fn search_smp(
         return main_searcher.search(board, tt, limits);
     }
 
-    let prev_stop = stop_flag.load(Ordering::Relaxed);
-    let _ = prev_stop;
+    let need = threads - 1;
+    let contempt = main_searcher.contempt;
+    let nnue_blend = main_searcher.nnue_blend;
+    while helpers.len() < need {
+        let tid = helpers.len() + 1;
+        let mut h = Searcher::new(contempt);
+        h.thread_id = tid;
+        h.set_external_stop(stop_flag.clone());
+        helpers.push(h);
+    }
+    helpers.truncate(need);
+    for (idx, h) in helpers.iter_mut().enumerate() {
+        h.thread_id = idx + 1;
+        h.contempt = contempt;
+        h.nnue_blend = nnue_blend;
+        h.set_external_stop(stop_flag.clone());
+    }
 
     let main_result = std::thread::scope(|scope| {
-        for tid in 1..threads {
+        for helper in helpers.iter_mut() {
             let mut b_clone = board.clone();
             let mut h_limits = limits.clone();
             h_limits.silent = true;
-            let shared_stop = stop_flag.clone();
-            let contempt = main_searcher.contempt;
-            let nnue_blend = main_searcher.nnue_blend;
-
             scope.spawn(move || {
-                let mut helper = Searcher::new(contempt);
-                helper.nnue_blend = nnue_blend;
-                helper.thread_id = tid;
-                helper.set_external_stop(shared_stop);
                 helper.search(&mut b_clone, tt, h_limits);
             });
         }
