@@ -20,6 +20,8 @@ const CORR_SIZE: usize = 16_384;
 const CORR_MASK: usize = CORR_SIZE - 1;
 const CORR_SCALE: i32 = 256;
 const CORR_MAX: i32 = CORR_SCALE * 32;
+const PAWN_HIST_SIZE: usize = 256;
+const PAWN_HIST_MASK: usize = PAWN_HIST_SIZE - 1;
 
 static LMR_TABLE: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
 
@@ -86,6 +88,8 @@ pub struct Searcher {
     cap_history: [[[i32; 6]; 64]; 6],
     // Compact 1-ply continuation history: [prev_piece][prev_to][cur_to] (48KB, L2-resident!)
     conthist1: Box<[[[i16; 64]; 64]; 6]>,
+    // Pawn-structure quiet move history: [pawn_hash & 255][piece][to] (192KB, L2-resident)
+    pawn_hist: Box<[[[i16; 64]; 6]; PAWN_HIST_SIZE]>,
     // Correction histories: 16K i16 pawn + white/black non-pawn + minor + 1+2-ply continuation
     pawn_corr: Box<[[i16; CORR_SIZE]; 2]>,
     non_pawn_corr: Box<[[[i16; CORR_SIZE]; 2]; 2]>,
@@ -123,6 +127,7 @@ impl Searcher {
             history: [[[0; 64]; 64]; 2],
             cap_history: [[[0; 6]; 64]; 6],
             conthist1: Box::new([[[0i16; 64]; 64]; 6]),
+            pawn_hist: Box::new([[[0i16; 64]; 6]; PAWN_HIST_SIZE]),
             pawn_corr: Box::new([[0i16; CORR_SIZE]; 2]),
             non_pawn_corr: Box::new([[[0i16; CORR_SIZE]; 2]; 2]),
             minor_corr: Box::new([[0i16; CORR_SIZE]; 2]),
@@ -153,6 +158,11 @@ impl Searcher {
         self.history = [[[0; 64]; 64]; 2];
         self.cap_history = [[[0; 6]; 64]; 6];
         for a in self.conthist1.iter_mut() {
+            for b in a.iter_mut() {
+                b.fill(0);
+            }
+        }
+        for a in self.pawn_hist.iter_mut() {
             for b in a.iter_mut() {
                 b.fill(0);
             }
@@ -408,6 +418,26 @@ impl Searcher {
     }
 
     #[inline]
+    fn update_pawn_hist(&mut self, board: &Board, piece: Piece, to: usize, bonus: i32) {
+        if piece == Piece::None {
+            return;
+        }
+        let clamped = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
+        let entry = &mut self.pawn_hist[(board.pawn_hash as usize) & PAWN_HIST_MASK][piece.index()][to];
+        let v = *entry as i32;
+        *entry = (v + clamped - (v * clamped.abs()) / HISTORY_MAX)
+            .clamp(-HISTORY_MAX, HISTORY_MAX) as i16;
+    }
+
+    #[inline]
+    fn get_pawn_hist(&self, board: &Board, piece: Piece, to: usize) -> i32 {
+        if piece == Piece::None {
+            return 0;
+        }
+        self.pawn_hist[(board.pawn_hash as usize) & PAWN_HIST_MASK][piece.index()][to] as i32
+    }
+
+    #[inline]
     fn update_cap_history(&mut self, attacker: Piece, to: usize, victim: Piece, bonus: i32) {
         if attacker == Piece::None || victim == Piece::None {
             return;
@@ -470,6 +500,7 @@ impl Searcher {
         let moved = board.mailbox[m.from_sq()];
         self.history[board.side.index()][m.from_sq()][m.to_sq()]
             + self.get_conthist(ply, moved, m.to_sq())
+            + self.get_pawn_hist(board, moved, m.to_sq())
     }
 
     #[inline]
@@ -1042,8 +1073,9 @@ impl Searcher {
                         r -= 1;
                     }
                     let hist = self.history[board.side.flip().index()][m.from_sq()][m.to_sq()]
-                        + self.get_conthist(ply, attacker, m.to_sq());
-                    r -= (hist / 5000).clamp(-2, 2);
+                        + self.get_conthist(ply, attacker, m.to_sq())
+                        + self.get_pawn_hist(board, attacker, m.to_sq());
+                    r -= (hist / 6000).clamp(-2, 2);
                     r = r.clamp(0, new_depth.saturating_sub(1));
                 }
 
@@ -1119,9 +1151,11 @@ impl Searcher {
                             let side = board.side.index();
                             self.update_history(side, m, bonus);
                             self.update_conthist(ply, attacker, m.to_sq(), bonus);
+                            self.update_pawn_hist(board, attacker, m.to_sq(), bonus);
                             for &(qm, qp) in &quiet_tried[..quiet_count] {
                                 self.update_history(side, qm, -bonus);
                                 self.update_conthist(ply, qp, qm.to_sq(), -bonus);
+                                self.update_pawn_hist(board, qp, qm.to_sq(), -bonus);
                             }
                         } else if m.is_capture() {
                             self.update_cap_history(attacker, m.to_sq(), victim, bonus);
