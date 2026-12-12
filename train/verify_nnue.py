@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-Standalone verifier for Spike's quantized i16 NNUE binaries.
+Standalone verifier for Spike's Multi-Bucket quantized i16 NNUE binaries.
 
 Uses ONLY Python standard library (no PyTorch or NumPy required).
 Matches `src/nnue.rs` byte-for-byte:
-  - INPUT_SIZE  = 768
-  - HIDDEN_SIZE = 256
+  - INPUT_SIZE     = 768
+  - HIDDEN_SIZE    = 512
+  - OUTPUT_BUCKETS = 8   (output_bucket(pc) = min(max(pc - 2, 0) // 4, 7))
   - QA = 255, QB = 64, SCALE = 400
   - Little-endian i16 layout:
-      ft_weights[768][256]  (393,216 bytes)
-      ft_bias[256]          (    512 bytes)
-      out_weights[2][256]   (  1,024 bytes)
-      out_bias              (      2 bytes)
-      total payload       =  394,754 bytes
-      align(32) padded    =  394,784 bytes (std::mem::size_of::<NnueNetwork>() in src/nnue.rs)
+      1. ft_weights[768][512]          (393,216 i16 = 786,432 bytes)
+      2. ft_bias[512]                  (    512 i16 =   1,024 bytes)
+      3. For each bucket b in 0..8:
+           out_weights[b][0][512]      (    512 i16 =   1,024 bytes, STM / us)
+           out_weights[b][1][512]      (    512 i16 =   1,024 bytes, NSTM / them)
+           out_bias[b]                 (      1 i16 =       2 bytes)
+      Total = 401,928 i16 = 803,856 bytes.
 
 Usage:
     # Generate a synthetic test NNUE, verify it in pure Python, and clean up:
@@ -39,35 +41,42 @@ import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 INPUT_SIZE = 768
-HIDDEN_SIZE = 256
+HIDDEN_SIZE = 512
+OUTPUT_BUCKETS = 8
 QA = 255
 QB = 64
 SCALE = 400
 
-NUM_FT_WEIGHTS = INPUT_SIZE * HIDDEN_SIZE  # 196,608
-NUM_FT_BIAS = HIDDEN_SIZE                  # 256
-NUM_OUT_WEIGHTS = 2 * HIDDEN_SIZE          # 512
-NUM_TOTAL_I16 = NUM_FT_WEIGHTS + NUM_FT_BIAS + NUM_OUT_WEIGHTS + 1  # 197,377
+NUM_FT_WEIGHTS = INPUT_SIZE * HIDDEN_SIZE                  # 393,216
+NUM_FT_BIAS = HIDDEN_SIZE                                  # 512
+NUM_BUCKET_WEIGHTS = 2 * HIDDEN_SIZE                       # 1,024
+NUM_BUCKET_I16 = NUM_BUCKET_WEIGHTS + 1                    # 1,025
+NUM_OUT_WEIGHTS = OUTPUT_BUCKETS * NUM_BUCKET_WEIGHTS      # 8,192
+NUM_TOTAL_I16 = NUM_FT_WEIGHTS + NUM_FT_BIAS + OUTPUT_BUCKETS * NUM_BUCKET_I16  # 401,928
 
-PAYLOAD_BYTES = NUM_TOTAL_I16 * 2          # 394,754
-ALIGN_BYTES = 32
-ALIGNED_BYTES = ((PAYLOAD_BYTES + ALIGN_BYTES - 1) // ALIGN_BYTES) * ALIGN_BYTES  # 394,784
-TRAILING_PAD_BYTES = ALIGNED_BYTES - PAYLOAD_BYTES  # 30
+PAYLOAD_BYTES = NUM_TOTAL_I16 * 2                          # 803,856
 
 PIECE_MAP = {
     "P": (0, 0), "N": (0, 1), "B": (0, 2), "R": (0, 3), "Q": (0, 4), "K": (0, 5),
     "p": (1, 0), "n": (1, 1), "b": (1, 2), "r": (1, 3), "q": (1, 4), "k": (1, 5),
 }
 
+# Covers all 8 material buckets (0..7) plus material & STM ordering checks.
 TEST_FENS: List[Tuple[str, str]] = [
-    ("startpos_w", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"),
-    ("startpos_b", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"),
-    ("white_up_q_w", "rnb1kbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"),
-    ("white_up_q_b", "rnb1kbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 2"),
-    ("black_up_q_w", "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 2"),
-    ("black_up_q_b", "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNB1KBNR b KQkq - 0 2"),
-    ("kiwipete_w", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"),
-    ("endgame_b", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 b - - 0 1"),
+    ("bucket0_kp_w", "8/8/4k3/8/8/4P3/4K3/8 w - - 0 1"),                                         #  3 pcs -> b0
+    ("bucket1_rk_w", "8/5pk1/6p1/8/3R4/5P2/5PK1/r7 w - - 0 1"),                                  #  8 pcs -> b1
+    ("bucket2_end_b", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 b - - 0 1"),                              # 10 pcs -> b2
+    ("bucket3_mid_w", "2r3k1/5ppp/p3p3/8/3P4/4PN2/P4PPP/2R3K1 w - - 0 1"),                       # 16 pcs -> b3
+    ("bucket4_mid_b", "3r2k1/pp3ppp/2n1pn2/8/3P4/2NB1N2/PP3PPP/3R2K1 b - - 0 1"),                # 21 pcs -> b4
+    ("bucket5_mid_w", "r2q1rk1/pp2bppp/2n1pn2/8/3P4/2NB1N2/P3QPPP/R4RK1 w - - 0 1"),             # 25 pcs -> b5
+    ("bucket6_opn_b", "r1bq1rk1/pp2bppp/4pn2/3p4/3P4/2NBP3/PP3PPP/R1BQ1RK1 b - - 0 1"),          # 28 pcs -> b6
+    ("startpos_w", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"),                  # 32 pcs -> b7
+    ("startpos_b", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"),                  # 32 pcs -> b7
+    ("white_up_q_w", "rnb1kbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"),              # 31 pcs -> b7
+    ("white_up_q_b", "rnb1kbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 2"),              # 31 pcs -> b7
+    ("black_up_q_w", "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 2"),              # 31 pcs -> b7
+    ("black_up_q_b", "rnbqkbnr/pppp1ppp/8/4p3/8/8/PPPPPPPP/RNB1KBNR b KQkq - 0 2"),              # 31 pcs -> b7
+    ("kiwipete_w", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"),      # 32 pcs -> b7
 ]
 
 
@@ -92,6 +101,11 @@ def feature_index(perspective: int, piece_color: int, piece: int, sq: int) -> in
     rel_color = 0 if perspective == piece_color else 1
     rel_sq = sq if perspective == 0 else (sq ^ 56)
     return rel_color * 384 + piece * 64 + rel_sq
+
+
+def output_bucket(piece_count: int) -> int:
+    """Exact match to src/nnue.rs::output_bucket."""
+    return min(max(piece_count - 2, 0) // 4, OUTPUT_BUCKETS - 1)
 
 
 def parse_fen(fen: str) -> Tuple[int, List[Tuple[int, int, int]]]:
@@ -135,12 +149,14 @@ class NnueModel:
         self,
         ft_weights: array.array,
         ft_bias: array.array,
-        out_weights: array.array,
-        out_bias: int,
+        out_weights: List[array.array],
+        out_bias: List[int],
     ):
         assert len(ft_weights) == NUM_FT_WEIGHTS
         assert len(ft_bias) == NUM_FT_BIAS
-        assert len(out_weights) == NUM_OUT_WEIGHTS
+        assert len(out_weights) == OUTPUT_BUCKETS
+        assert all(len(w) == NUM_BUCKET_WEIGHTS for w in out_weights)
+        assert len(out_bias) == OUTPUT_BUCKETS
         self.ft_weights = ft_weights
         self.ft_bias = ft_bias
         self.out_weights = out_weights
@@ -157,38 +173,50 @@ class NnueModel:
         if sys.byteorder != "little":
             vals.byteswap()
 
-        off0 = NUM_FT_WEIGHTS
-        off1 = off0 + NUM_FT_BIAS
-        off2 = off1 + NUM_OUT_WEIGHTS
+        off = 0
+        ft_weights = vals[off : off + NUM_FT_WEIGHTS]
+        off += NUM_FT_WEIGHTS
+        ft_bias = vals[off : off + NUM_FT_BIAS]
+        off += NUM_FT_BIAS
+
+        out_weights: List[array.array] = []
+        out_bias: List[int] = []
+        for _ in range(OUTPUT_BUCKETS):
+            out_weights.append(vals[off : off + NUM_BUCKET_WEIGHTS])
+            off += NUM_BUCKET_WEIGHTS
+            out_bias.append(int(vals[off]))
+            off += 1
+        assert off == NUM_TOTAL_I16
+
         return cls(
-            ft_weights=vals[0:off0],
-            ft_bias=vals[off0:off1],
-            out_weights=vals[off1:off2],
-            out_bias=int(vals[off2]),
+            ft_weights=ft_weights,
+            ft_bias=ft_bias,
+            out_weights=out_weights,
+            out_bias=out_bias,
         )
 
-    def to_bytes(self, pad_align32: bool = True) -> bytes:
+    def to_bytes(self) -> bytes:
         buf = array.array("h")
         buf.extend(self.ft_weights)
         buf.extend(self.ft_bias)
-        buf.extend(self.out_weights)
-        buf.append(self.out_bias)
+        for b in range(OUTPUT_BUCKETS):
+            buf.extend(self.out_weights[b])
+            buf.append(self.out_bias[b])
         if sys.byteorder != "little":
             buf.byteswap()
         raw = buf.tobytes()
         assert len(raw) == PAYLOAD_BYTES
-        if pad_align32:
-            raw += b"\x00" * TRAILING_PAD_BYTES
         return raw
 
-    def evaluate_fen(self, fen: str) -> Tuple[int, bool, bool]:
+    def evaluate_fen(self, fen: str) -> Tuple[int, int, bool, bool]:
         """
         Evaluate a FEN using exact src/nnue.rs integer SCReLU arithmetic.
 
         Returns:
-            (eval_cp_stm, scalar_avx2_match, acc_wrapped)
+            (eval_cp_stm, bucket, scalar_avx2_match, acc_wrapped)
         """
         stm, pieces = parse_fen(fen)
+        bucket = output_bucket(len(pieces))
         white_acc = list(self.ft_bias)
         black_acc = list(self.ft_bias)
         acc_wrapped = False
@@ -210,7 +238,8 @@ class NnueModel:
         else:
             us_acc, them_acc = black_acc, white_acc
 
-        out_w = self.out_weights
+        out_w = self.out_weights[bucket]
+        out_b = self.out_bias[bucket]
         sum_scalar = 0
         sum_avx2 = 0
         for j in range(HIDDEN_SIZE):
@@ -223,31 +252,33 @@ class NnueModel:
             # Mirror AVX2: _mm256_madd_epi16(clamped, _mm256_mullo_epi16(clamped, w))
             sum_avx2 += cu * wrapping_mul_i16(cu, wu) + ct * wrapping_mul_i16(ct, wt)
 
-        eval_cp = rust_div_i32((rust_div_i32(sum_scalar, QA) + self.out_bias) * SCALE, QA * QB)
-        return eval_cp, (sum_scalar == sum_avx2), acc_wrapped
+        eval_cp = rust_div_i32((rust_div_i32(sum_scalar, QA) + out_b) * SCALE, QA * QB)
+        return eval_cp, bucket, (sum_scalar == sum_avx2), acc_wrapped
 
 
-def generate_synthetic_nnue(out_path: str, pad_align32: bool = True) -> NnueModel:
+def generate_synthetic_nnue(out_path: str) -> NnueModel:
     """
-    Create a deterministic, realistic synthetic NNUE for verification.
+    Create a deterministic, realistic synthetic Multi-Bucket NNUE for verification.
 
     Features:
-      - Exercises all 256 hidden neurons (all 16 AVX2 16-lane chunks)
+      - Exercises all 512 hidden neurons (all 32 AVX2 16-lane chunks)
+      - Exercises all 8 output buckets with distinct per-bucket weights and biases
       - Includes positive & negative ft_weights, ft_bias, out_weights, and non-zero out_bias
       - Encodes material + piece-square incentives so stronger sides score higher
-      - Keeps all out_weights inside [-127, 127] for guaranteed AVX2 i16 safety
+      - Keeps all out_weights inside [-127, 127] (|w| <= 128) for guaranteed AVX2 i16 safety
     """
     piece_strength = [10, 32, 33, 50, 90, 0]  # P, N, B, R, Q, K
 
     ft_weights = array.array("h", [0] * NUM_FT_WEIGHTS)
     ft_bias = array.array("h", [0] * NUM_FT_BIAS)
-    out_weights = array.array("h", [0] * NUM_OUT_WEIGHTS)
+    out_weights = [array.array("h", [0] * NUM_BUCKET_WEIGHTS) for _ in range(OUTPUT_BUCKETS)]
+    out_bias: List[int] = [0] * OUTPUT_BUCKETS
 
-    # Biases spanning negative and positive values so some neurons clamp to 0 and some activate
+    # Biases spanning values so some neurons clamp to 0 and some activate
     for j in range(HIDDEN_SIZE):
         ft_bias[j] = 40 + ((j * 13) % 55) - 20  # in [20, 74]
 
-    # Material + square-aware weights across all 256 hidden neurons
+    # Material + square-aware weights across all 512 hidden neurons
     for rel_c in range(2):
         sign = 1 if rel_c == 0 else -1
         for p in range(6):
@@ -270,25 +301,25 @@ def generate_synthetic_nnue(out_path: str, pad_align32: bool = True) -> NnueMode
                         val = sign * ((base * 3) // 8) - ((j % 7) - 3)
                     ft_weights[row_off + j] = max(-500, min(500, val))
 
-    # Output weights: perspective 0 (us) positive on even-aligned material neurons,
-    # perspective 1 (them) negated so perspective symmetry holds cleanly.
-    for j in range(HIDDEN_SIZE):
-        if j % 4 == 0:
-            wu = 24 + (j % 16)
-        elif j % 4 == 1:
-            wu = -(18 + (j % 13))
-        elif j % 4 == 2:
-            wu = 11 if (j % 8 == 2) else -9
-        else:
-            wu = 15 + (j % 9)
-        out_weights[j] = max(-127, min(127, wu))
-        out_weights[HIDDEN_SIZE + j] = max(-127, min(127, -wu // 2))
-
-    # Small non-zero tempo bias (~ +10 cp): 10 * QA * QB / SCALE ≈ 408
-    out_bias = 408
+    # Distinct per-bucket output weights & biases across all 8 buckets, strictly within [-127, 127]
+    for b in range(OUTPUT_BUCKETS):
+        bw = out_weights[b]
+        for j in range(HIDDEN_SIZE):
+            if j % 4 == 0:
+                wu = 16 + ((j + b * 3) % 16) + b
+            elif j % 4 == 1:
+                wu = -(12 + ((j + b * 5) % 13) + b)
+            elif j % 4 == 2:
+                wu = (9 + b) if ((j + b) % 8 == 2) else -(7 + b)
+            else:
+                wu = 10 + ((j + b * 7) % 9) + b
+            bw[j] = max(-127, min(127, wu))
+            bw[HIDDEN_SIZE + j] = max(-127, min(127, -wu // 2))
+        # Distinct non-zero tempo bias per bucket (~ +5 to +13 cp)
+        out_bias[b] = 204 + b * 48
 
     model = NnueModel(ft_weights, ft_bias, out_weights, out_bias)
-    raw = model.to_bytes(pad_align32=pad_align32)
+    raw = model.to_bytes()
     out_dir = os.path.dirname(os.path.abspath(out_path))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -373,7 +404,6 @@ def cross_check_engine(
 
 def verify_file(
     path: str,
-    allow_unpadded: bool = False,
     engine_path: Optional[str] = None,
     expect_material_ordering: bool = False,
 ) -> bool:
@@ -390,45 +420,54 @@ def verify_file(
     size = len(data)
     print(
         f"File size: {size:,} bytes "
-        f"(payload={PAYLOAD_BYTES:,}, src/nnue.rs align(32)={ALIGNED_BYTES:,})"
+        f"(expected={PAYLOAD_BYTES:,} bytes = {NUM_TOTAL_I16:,} i16, "
+        f"arch=({INPUT_SIZE}->{HIDDEN_SIZE})x2->{OUTPUT_BUCKETS})"
     )
 
     if size < PAYLOAD_BYTES:
-        print(f"[FAIL] File smaller than payload size ({size} < {PAYLOAD_BYTES} bytes)")
+        print(f"[FAIL] File smaller than payload size ({size:,} < {PAYLOAD_BYTES:,} bytes)")
         return False
     elif size == PAYLOAD_BYTES:
-        if allow_unpadded:
-            print(
-                f"[WARN] Exact unpadded payload ({PAYLOAD_BYTES:,} bytes). "
-                f"Note: src/nnue.rs checks size_of::<NnueNetwork>() == {ALIGNED_BYTES:,} bytes."
-            )
-        else:
-            print(
-                f"[FAIL] File is {PAYLOAD_BYTES:,} bytes (missing {TRAILING_PAD_BYTES}-byte "
-                f"align(32) trailing padding required by src/nnue.rs::load_from_file, "
-                f"which expects >= {ALIGNED_BYTES:,} bytes). Pass --allow-unpadded to inspect anyway."
-            )
-            ok = False
-    elif size == ALIGNED_BYTES:
-        pad = data[PAYLOAD_BYTES:ALIGNED_BYTES]
-        if pad != b"\x00" * TRAILING_PAD_BYTES:
-            print(f"[WARN] Trailing {TRAILING_PAD_BYTES} alignment bytes are non-zero")
-        else:
-            print(f"[PASS] Exact byte size matches src/nnue.rs ({PAYLOAD_BYTES:,} + {TRAILING_PAD_BYTES} zero pad = {ALIGNED_BYTES:,})")
-    elif size < ALIGNED_BYTES:
         print(
-            f"[FAIL] Unexpected file size {size:,} (between {PAYLOAD_BYTES:,} and {ALIGNED_BYTES:,})"
+            f"[PASS] Exact byte size matches src/nnue.rs "
+            f"({NUM_TOTAL_I16:,} i16 = {PAYLOAD_BYTES:,} bytes)"
         )
-        ok = False
     else:
-        print(f"[WARN] File has {size - ALIGNED_BYTES:,} extra trailing bytes beyond {ALIGNED_BYTES:,}")
+        print(
+            f"[WARN] File has {size - PAYLOAD_BYTES:,} extra trailing bytes beyond {PAYLOAD_BYTES:,}"
+        )
 
     model = NnueModel.from_bytes(data)
+
+    # Round-trip serialization check
+    if model.to_bytes() != data[:PAYLOAD_BYTES]:
+        print("[FAIL] Binary round-trip serialization mismatch!")
+        ok = False
+
+    # Verify bucket formula boundary mapping
+    expected_buckets = [
+        (0, 0), (1, 0), (2, 0), (5, 0),
+        (6, 1), (9, 1),
+        (10, 2), (13, 2),
+        (14, 3), (17, 3),
+        (18, 4), (21, 4),
+        (22, 5), (25, 5),
+        (26, 6), (29, 6),
+        (30, 7), (32, 7), (36, 7),
+    ]
+    for pc, exp_b in expected_buckets:
+        got_b = output_bucket(pc)
+        if got_b != exp_b:
+            print(f"[FAIL] output_bucket({pc}) = {got_b}, expected {exp_b}")
+            ok = False
 
     # Weight statistics & sanity checks
     ft_w_s = array_stats(model.ft_weights)
     ft_b_s = array_stats(model.ft_bias)
-    out_w_s = array_stats(model.out_weights)
+    all_out_w = array.array("h")
+    for bw in model.out_weights:
+        all_out_w.extend(bw)
+    out_w_s = array_stats(all_out_w)
 
     print(
         f"ft_weights : min={ft_w_s['min']:7.0f} max={ft_w_s['max']:7.0f} "
@@ -440,9 +479,17 @@ def verify_file(
     )
     print(
         f"out_weights: min={out_w_s['min']:7.0f} max={out_w_s['max']:7.0f} "
-        f"mean={out_w_s['mean']:+7.2f} std={out_w_s['std']:6.2f} nz={out_w_s['nonzero_pct']:5.1f}%"
+        f"mean={out_w_s['mean']:+7.2f} std={out_w_s['std']:6.2f} nz={out_w_s['nonzero_pct']:5.1f}% "
+        f"(all {OUTPUT_BUCKETS} buckets)"
     )
-    print(f"out_bias   : {model.out_bias} (approx {model.out_bias * SCALE / (QA * QB):+.1f} cp)")
+    for b in range(OUTPUT_BUCKETS):
+        bs = array_stats(model.out_weights[b])
+        ob = model.out_bias[b]
+        print(
+            f"  bucket[{b}] : w=[{bs['min']:+4.0f}, {bs['max']:+4.0f}] "
+            f"std={bs['std']:5.2f} nz={bs['nonzero_pct']:5.1f}% | "
+            f"bias={ob:+6d} ({ob * SCALE / (QA * QB):+6.1f} cp)"
+        )
 
     if ft_w_s["nonzero_pct"] == 0.0 or out_w_s["nonzero_pct"] == 0.0:
         print("[FAIL] Degenerate all-zero weights detected")
@@ -463,27 +510,35 @@ def verify_file(
     # Exact integer SCReLU evaluation across test positions + perspective mirror symmetry
     print("\n--- Exact Integer SCReLU Inference (src/nnue.rs math) ---")
     py_scores: Dict[str, int] = {}
+    buckets_seen = set()
     any_avx2_mismatch = False
     any_acc_wrap = False
     any_mirror_mismatch = False
 
     for name, fen in TEST_FENS:
-        cp, avx2_ok, wrapped = model.evaluate_fen(fen)
-        mir_cp, _, _ = model.evaluate_fen(mirror_fen_colors(fen))
+        cp, bucket, avx2_ok, wrapped = model.evaluate_fen(fen)
+        mir_cp, mir_bucket, _, _ = model.evaluate_fen(mirror_fen_colors(fen))
         py_scores[name] = cp
+        buckets_seen.add(bucket)
         if not avx2_ok:
             any_avx2_mismatch = True
         if wrapped:
             any_acc_wrap = True
-        if cp != mir_cp:
+        if cp != mir_cp or bucket != mir_bucket:
             any_mirror_mismatch = True
         if abs(cp) > 30000:
             print(f"[FAIL] Unreasonable eval magnitude on {name}: {cp} cp")
             ok = False
         print(
-            f"  {name:14s}: {cp:+6d} cp (STM) | mirror={mir_cp:+6d} cp | "
+            f"  {name:14s} [b{bucket}]: {cp:+6d} cp (STM) | mirror={mir_cp:+6d} cp | "
             f"avx2_eq={avx2_ok} | acc_wrap={wrapped}"
         )
+
+    if len(buckets_seen) != OUTPUT_BUCKETS:
+        print(f"[FAIL] Test suite covered only buckets {sorted(buckets_seen)}, expected 0..{OUTPUT_BUCKETS - 1}")
+        ok = False
+    else:
+        print(f"[PASS] All {OUTPUT_BUCKETS} material output buckets (0..{OUTPUT_BUCKETS - 1}) verified")
 
     if any_avx2_mismatch:
         print("[FAIL] Scalar vs AVX2 i16 dot-product divergence detected!")
@@ -546,7 +601,7 @@ def verify_file(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Verify Spike quantized i16 NNUE files (stdlib-only, no torch needed)."
+        description="Verify Spike Multi-Bucket quantized i16 NNUE files (stdlib-only, no torch needed)."
     )
     ap.add_argument(
         "positional_file",
@@ -559,11 +614,6 @@ def main() -> int:
         "--generate",
         default="",
         help="Generate a synthetic test .nnue at this path and verify it",
-    )
-    ap.add_argument(
-        "--allow-unpadded",
-        action="store_true",
-        help="Accept raw 394,754-byte payload without 30-byte align(32) padding",
     )
     ap.add_argument(
         "--engine",
@@ -586,10 +636,9 @@ def main() -> int:
     target_file = args.file or args.positional_file
 
     if args.generate:
-        generate_synthetic_nnue(args.generate, pad_align32=not args.allow_unpadded)
+        generate_synthetic_nnue(args.generate)
         ok = verify_file(
             args.generate,
-            allow_unpadded=args.allow_unpadded,
             engine_path=engine_path,
             expect_material_ordering=True,
         )
@@ -598,7 +647,6 @@ def main() -> int:
     if target_file:
         ok = verify_file(
             target_file,
-            allow_unpadded=args.allow_unpadded,
             engine_path=engine_path,
             expect_material_ordering=False,
         )
@@ -608,10 +656,9 @@ def main() -> int:
     with tempfile.NamedTemporaryFile(prefix="spike_synth_", suffix=".nnue", delete=False) as tf:
         tmp_path = tf.name
     try:
-        generate_synthetic_nnue(tmp_path, pad_align32=not args.allow_unpadded)
+        generate_synthetic_nnue(tmp_path)
         ok = verify_file(
             tmp_path,
-            allow_unpadded=args.allow_unpadded,
             engine_path=engine_path,
             expect_material_ordering=True,
         )

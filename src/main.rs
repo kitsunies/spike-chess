@@ -32,6 +32,7 @@ fn main() {
                 let mut games = 200usize;
                 let mut threads = 4usize;
                 let mut nodes = 6000u64;
+                let mut seed = 1u64;
                 let mut out = "train/data/selfplay.txt".to_string();
                 let mut i = 2;
                 while i < args.len() {
@@ -48,6 +49,10 @@ fn main() {
                             nodes = args[i + 1].parse().unwrap_or(nodes);
                             i += 1;
                         }
+                        "--seed" if i + 1 < args.len() => {
+                            seed = args[i + 1].parse().unwrap_or(seed);
+                            i += 1;
+                        }
                         "--out" if i + 1 < args.len() => {
                             out = args[i + 1].clone();
                             i += 1;
@@ -56,7 +61,7 @@ fn main() {
                     }
                     i += 1;
                 }
-                datagen::run_datagen(games, threads, nodes, &out);
+                datagen::run_datagen(games, threads, nodes, seed, &out);
                 return;
             }
             _ => {}

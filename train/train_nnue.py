@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """
-Fast GPU/CPU trainer for Spike's Perspective Quantized NNUE:
-    (768 -> 256)x2 -> 1 with SCReLU activation.
+Fast GPU/CPU trainer for Spike's Multi-Bucket Perspective Quantized NNUE:
+    (768 -> 512)x2 -> 8 Output Buckets with SCReLU activation.
 
 Architecture & quantization match `src/nnue.rs` byte-for-byte:
-  - INPUT_SIZE  = 768  (2 relative colors * 6 pieces * 64 squares)
-  - HIDDEN_SIZE = 256
+  - INPUT_SIZE     = 768  (2 relative colors * 6 pieces * 64 squares)
+  - HIDDEN_SIZE    = 512
+  - OUTPUT_BUCKETS = 8    (output_bucket(pc) = min(max(pc - 2, 0) // 4, 7))
   - QA = 255, QB = 64, SCALE = 400
   - Activation: SCReLU(x) = clamp(x, 0, 1)^2
   - Binary layout (little-endian i16):
-      ft_weights[768][256]  (393,216 bytes)
-      ft_bias[256]          (    512 bytes)
-      out_weights[2][256]   (  1,024 bytes)
-      out_bias              (      2 bytes)
-      padding               (     30 zero bytes for #[repr(C, align(32))] -> 394,784 bytes)
+      1. ft_weights[768][512]          (393,216 i16 = 786,432 bytes)
+      2. ft_bias[512]                  (    512 i16 =   1,024 bytes)
+      3. For each bucket b in 0..8:
+           out_weights[b][0][512]      (    512 i16 =   1,024 bytes, STM / us)
+           out_weights[b][1][512]      (    512 i16 =   1,024 bytes, NSTM / them)
+           out_bias[b]                 (      1 i16 =       2 bytes)
+      Total = 401,928 i16 = 803,856 bytes.
 
 Expected training data format (plain text, one position per line):
     <FEN> | <eval_cp_white_pov> | <wdl_white_pov>
@@ -38,15 +41,16 @@ import torch
 import torch.nn as nn
 
 INPUT_SIZE = 768
-HIDDEN_SIZE = 256
+HIDDEN_SIZE = 512
+OUTPUT_BUCKETS = 8
 QA = 255
 QB = 64
 SCALE = 400.0
 
-PAYLOAD_BYTES = (INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + 2 * HIDDEN_SIZE + 1) * 2  # 394,754
-ALIGN_BYTES = 32
-ALIGNED_BYTES = ((PAYLOAD_BYTES + ALIGN_BYTES - 1) // ALIGN_BYTES) * ALIGN_BYTES  # 394,784
-TRAILING_PAD_BYTES = ALIGNED_BYTES - PAYLOAD_BYTES  # 30
+PAYLOAD_I16_COUNT = (
+    INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (2 * HIDDEN_SIZE + 1)
+)  # 401,928
+PAYLOAD_BYTES = PAYLOAD_I16_COUNT * 2  # 803,856
 
 # Clamping weights to [-1.98, 1.98] guarantees:
 # - ft_w in [-505, 505]: sum of 32 pieces + bias stays well within i16 [-32768, 32767]
@@ -82,6 +86,20 @@ def fen_to_us_features(fen: str) -> Tuple[int, List[int]]:
             us_feats.append(rel_c * 384 + p * 64 + rel_sq)
             file += 1
     return stm, us_feats
+
+
+def output_bucket(piece_count: int) -> int:
+    """Material-phase output bucket matching src/nnue.rs::output_bucket."""
+    return min(max(piece_count - 2, 0) // 4, OUTPUT_BUCKETS - 1)
+
+
+def compute_buckets_from_indices(us_idx: torch.Tensor) -> torch.Tensor:
+    """Compute material-phase output bucket in [0, OUTPUT_BUCKETS - 1] from padded us_idx."""
+    piece_count = (us_idx != INPUT_SIZE).sum(dim=1)
+    clamped = torch.clamp(piece_count - 2, min=0)
+    return torch.clamp(torch.div(clamped, 4, rounding_mode="floor"), max=OUTPUT_BUCKETS - 1).to(
+        torch.long
+    )
 
 
 def flip_perspective_indices(us_idx: torch.Tensor) -> torch.Tensor:
@@ -120,19 +138,22 @@ def load_dataset(
     eval_scale: float = SCALE,
     max_samples: int = 0,
     cp_clip: float = 10000.0,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Load plain-text datagen files into compact contiguous NumPy arrays:
       - us_indices: int16 array of shape (N, max_pieces), padded with INPUT_SIZE (768)
+      - buckets:    uint8 array of shape (N,) in [0, OUTPUT_BUCKETS - 1]
       - targets:    float32 array of shape (N,) in [0, 1] from side-to-move POV
     """
     t0 = time.perf_counter()
     chunk_size = 262_144
     us_chunks: List[np.ndarray] = []
+    bkt_chunks: List[np.ndarray] = []
     tgt_chunks: List[np.ndarray] = []
 
     max_pieces = MAX_PIECES_DEFAULT
     cur_us = np.full((chunk_size, max_pieces), INPUT_SIZE, dtype=np.int16)
+    cur_bkt = np.empty(chunk_size, dtype=np.uint8)
     cur_tgt = np.empty(chunk_size, dtype=np.float32)
     cur_n = 0
     total_n = 0
@@ -186,14 +207,17 @@ def load_dataset(
                     max_pieces = new_width
 
                 cur_us[cur_n, :n_feats] = us_feats
+                cur_bkt[cur_n] = output_bucket(n_feats)
                 cur_tgt[cur_n] = target
                 cur_n += 1
                 total_n += 1
 
                 if cur_n == chunk_size:
                     us_chunks.append(cur_us)
+                    bkt_chunks.append(cur_bkt)
                     tgt_chunks.append(cur_tgt)
                     cur_us = np.full((chunk_size, max_pieces), INPUT_SIZE, dtype=np.int16)
+                    cur_bkt = np.empty(chunk_size, dtype=np.uint8)
                     cur_tgt = np.empty(chunk_size, dtype=np.float32)
                     cur_n = 0
 
@@ -202,29 +226,34 @@ def load_dataset(
 
     if cur_n > 0:
         us_chunks.append(cur_us[:cur_n])
+        bkt_chunks.append(cur_bkt[:cur_n])
         tgt_chunks.append(cur_tgt[:cur_n])
 
     if total_n == 0:
         raise ValueError(f"Loaded 0 valid positions from {paths} (skipped={skipped}).")
 
     us_all = np.concatenate(us_chunks, axis=0) if len(us_chunks) > 1 else us_chunks[0]
+    bkt_all = np.concatenate(bkt_chunks, axis=0) if len(bkt_chunks) > 1 else bkt_chunks[0]
     tgt_all = np.concatenate(tgt_chunks, axis=0) if len(tgt_chunks) > 1 else tgt_chunks[0]
 
     dt = time.perf_counter() - t0
-    mem_mb = (us_all.nbytes + tgt_all.nbytes) / (1024 * 1024)
+    mem_mb = (us_all.nbytes + bkt_all.nbytes + tgt_all.nbytes) / (1024 * 1024)
+    bkt_counts = np.bincount(bkt_all, minlength=OUTPUT_BUCKETS)
+    bkt_str = " ".join(f"b{b}:{int(c):,}" for b, c in enumerate(bkt_counts))
     print(
         f"Loaded {total_n:,} positions from {len(paths)} file(s) in {dt:.2f}s "
         f"(skipped {skipped:,}, RAM {mem_mb:.1f} MB, width={us_all.shape[1]})"
     )
-    return us_all, tgt_all
+    print(f"Bucket distribution: {bkt_str}")
+    return us_all, bkt_all, tgt_all
 
 
 class SpikeNNUE(nn.Module):
     """
-    Perspective NNUE using sparse EmbeddingBag feature transformer:
-        (768 -> 256)x2 -> 1 with SCReLU activation.
+    Multi-Bucket Perspective NNUE using sparse EmbeddingBag feature transformer:
+        (768 -> 512)x2 -> 8 Output Buckets with SCReLU activation.
 
-    Mathematically identical to nn.Linear(768, 256) on multi-hot vectors,
+    Mathematically identical to nn.Linear(768, 512) on multi-hot vectors,
     but ~10x faster on GPU and CPU by avoiding dense 768-float zero tensors.
     """
 
@@ -239,7 +268,9 @@ class SpikeNNUE(nn.Module):
             sparse=False,
         )
         self.ft_bias = nn.Parameter(torch.zeros(HIDDEN_SIZE))
-        self.out = nn.Linear(HIDDEN_SIZE * 2, 1)
+        # Output layer: weight shape (OUTPUT_BUCKETS, 2 * HIDDEN_SIZE), bias shape (OUTPUT_BUCKETS,)
+        # Row b holds [out_weights[b][0][0..512] (STM/us), out_weights[b][1][0..512] (NSTM/them)].
+        self.out = nn.Linear(HIDDEN_SIZE * 2, OUTPUT_BUCKETS)
         self._init_weights()
 
     def _init_weights(self) -> None:
@@ -253,19 +284,28 @@ class SpikeNNUE(nn.Module):
             self.out.bias.zero_()
 
     def forward_logits(
-        self, us_idx: torch.Tensor, them_idx: Optional[torch.Tensor] = None
+        self,
+        us_idx: torch.Tensor,
+        them_idx: Optional[torch.Tensor] = None,
+        buckets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if them_idx is None:
             them_idx = flip_perspective_indices(us_idx)
+        if buckets is None:
+            buckets = compute_buckets_from_indices(us_idx)
         us_h = torch.clamp(self.ft(us_idx) + self.ft_bias, 0.0, 1.0).square()
         them_h = torch.clamp(self.ft(them_idx) + self.ft_bias, 0.0, 1.0).square()
         h = torch.cat([us_h, them_h], dim=1)
-        return self.out(h).squeeze(-1)
+        all_logits = self.out(h)
+        return all_logits.gather(1, buckets.unsqueeze(1)).squeeze(1)
 
     def forward(
-        self, us_idx: torch.Tensor, them_idx: Optional[torch.Tensor] = None
+        self,
+        us_idx: torch.Tensor,
+        them_idx: Optional[torch.Tensor] = None,
+        buckets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return torch.sigmoid(self.forward_logits(us_idx, them_idx).float())
+        return torch.sigmoid(self.forward_logits(us_idx, them_idx, buckets).float())
 
     @torch.no_grad()
     def clamp_weights_(self) -> None:
@@ -278,13 +318,14 @@ class SpikeNNUE(nn.Module):
 
 class TensorBatcher:
     """
-    Zero-overhead vectorized batch iterator over contiguous feature/target tensors.
+    Zero-overhead vectorized batch iterator over contiguous feature/bucket/target tensors.
     Avoids Python per-sample DataLoader collation overhead on large GPU batches.
     """
 
     def __init__(
         self,
         us: torch.Tensor,
+        buckets: torch.Tensor,
         targets: torch.Tensor,
         batch_size: int,
         device: torch.device,
@@ -299,12 +340,15 @@ class TensorBatcher:
 
         if self.on_device:
             self.us = us.to(device, non_blocking=True)
+            self.buckets = buckets.to(device, non_blocking=True)
             self.targets = targets.to(device, non_blocking=True)
         elif device.type == "cuda":
             self.us = us.pin_memory()
+            self.buckets = buckets.pin_memory()
             self.targets = targets.pin_memory()
         else:
             self.us = us
+            self.buckets = buckets
             self.targets = targets
 
     def __len__(self) -> int:
@@ -317,20 +361,32 @@ class TensorBatcher:
             for start in range(0, self.n, self.batch_size):
                 idx = perm[start : start + self.batch_size]
                 if self.on_device:
-                    yield self.us[idx].to(torch.int32), self.targets[idx]
+                    yield (
+                        self.us[idx].to(torch.int32),
+                        self.buckets[idx].to(torch.long),
+                        self.targets[idx],
+                    )
                 else:
                     us_b = self.us[idx].to(self.device, dtype=torch.int32, non_blocking=True)
+                    bkt_b = self.buckets[idx].to(self.device, dtype=torch.long, non_blocking=True)
                     tgt_b = self.targets[idx].to(self.device, non_blocking=True)
-                    yield us_b, tgt_b
+                    yield us_b, bkt_b, tgt_b
         else:
             for start in range(0, self.n, self.batch_size):
                 end = min(start + self.batch_size, self.n)
                 if self.on_device:
-                    yield self.us[start:end].to(torch.int32), self.targets[start:end]
+                    yield (
+                        self.us[start:end].to(torch.int32),
+                        self.buckets[start:end].to(torch.long),
+                        self.targets[start:end],
+                    )
                 else:
                     us_b = self.us[start:end].to(self.device, dtype=torch.int32, non_blocking=True)
+                    bkt_b = self.buckets[start:end].to(
+                        self.device, dtype=torch.long, non_blocking=True
+                    )
                     tgt_b = self.targets[start:end].to(self.device, non_blocking=True)
-                    yield us_b, tgt_b
+                    yield us_b, bkt_b, tgt_b
 
 
 def resolve_amp_dtype(amp_mode: str, device: torch.device) -> Optional[torch.dtype]:
@@ -348,7 +404,11 @@ def resolve_amp_dtype(amp_mode: str, device: torch.device) -> Optional[torch.dty
 
 
 def should_preload_gpu(
-    us_np: np.ndarray, tgt_np: np.ndarray, device: torch.device, mode: str
+    us_np: np.ndarray,
+    bkt_np: np.ndarray,
+    tgt_np: np.ndarray,
+    device: torch.device,
+    mode: str,
 ) -> bool:
     if device.type != "cuda" or mode == "off":
         return False
@@ -357,23 +417,24 @@ def should_preload_gpu(
     # auto: preload to VRAM if dataset takes < 30% of free GPU memory
     try:
         free_bytes, _ = torch.cuda.mem_get_info(device)
-        data_bytes = us_np.nbytes + tgt_np.nbytes
+        data_bytes = us_np.nbytes + bkt_np.nbytes + tgt_np.nbytes
         return data_bytes < int(free_bytes * 0.30)
     except Exception:
         return False
 
 
-def export_quantized(model: SpikeNNUE, out_path: str, pad_align32: bool = True) -> int:
+def export_quantized(model: SpikeNNUE, out_path: str) -> int:
     """
     Quantize and write Spike's binary NNUE file matching src/nnue.rs byte-for-byte.
 
     Layout (all little-endian i16):
-      1. ft_weights[768][256]  (scaled by QA=255)
-      2. ft_bias[256]          (scaled by QA=255)
-      3. out_weights[2][256]   (scaled by QB=64, clipped to [-128, 127] for AVX2 i16 safety)
-      4. out_bias              (scaled by QA*QB=16320)
-      5. 30 zero padding bytes (when pad_align32=True) to match Rust's
-         #[repr(C, align(32))] std::mem::size_of::<NnueNetwork>() == 394,784 bytes.
+      1. ft_weights[768][512]          (scaled by QA=255)
+      2. ft_bias[512]                  (scaled by QA=255)
+      3. For each bucket b in 0..8:
+           out_weights[b][0][512]      (STM / us, scaled by QB=64, clipped to [-128, 127])
+           out_weights[b][1][512]      (NSTM / them, scaled by QB=64, clipped to [-128, 127])
+           out_bias[b]                 (1 i16, scaled by QA*QB=16320)
+      Total = 401,928 i16 = 803,856 bytes.
     """
     ft_w = (
         (model.ft.weight[:INPUT_SIZE].detach().cpu().float().numpy() * QA)
@@ -387,20 +448,32 @@ def export_quantized(model: SpikeNNUE, out_path: str, pad_align32: bool = True) 
         .clip(-32767, 32767)
         .astype("<i2")
     )
-    # Clip out_weights to [-128, 127] so QA * out_w = 255 * 128 = 32640 <= 32767
+    # Clip out_weights to [-128, 127] (|w| <= 128) so QA * out_w <= 255 * 128 = 32,640 <= 32,767
     # never wraps signed i16 inside AVX2 _mm256_mullo_epi16.
     out_w = (
-        (model.out.weight.detach().cpu().float().numpy().reshape(2, HIDDEN_SIZE) * QB)
+        (
+            model.out.weight.detach()
+            .cpu()
+            .float()
+            .numpy()
+            .reshape(OUTPUT_BUCKETS, 2, HIDDEN_SIZE)
+            * QB
+        )
         .round()
         .clip(-128, 127)
         .astype("<i2")
     )
-    out_b = int(round(float(model.out.bias.detach().cpu().float().item()) * QA * QB))
-    out_b = max(-32767, min(32767, out_b))
+    out_b = (
+        (model.out.bias.detach().cpu().float().numpy() * (QA * QB))
+        .round()
+        .clip(-32767, 32767)
+        .astype("<i2")
+    )
 
     assert ft_w.shape == (INPUT_SIZE, HIDDEN_SIZE)
     assert ft_b.shape == (HIDDEN_SIZE,)
-    assert out_w.shape == (2, HIDDEN_SIZE)
+    assert out_w.shape == (OUTPUT_BUCKETS, 2, HIDDEN_SIZE)
+    assert out_b.shape == (OUTPUT_BUCKETS,)
 
     out_dir = os.path.dirname(os.path.abspath(out_path))
     if out_dir:
@@ -409,18 +482,15 @@ def export_quantized(model: SpikeNNUE, out_path: str, pad_align32: bool = True) 
     with open(out_path, "wb") as f:
         f.write(ft_w.tobytes(order="C"))
         f.write(ft_b.tobytes(order="C"))
-        f.write(out_w.tobytes(order="C"))
-        f.write(struct.pack("<h", out_b))
-        if pad_align32:
-            f.write(b"\x00" * TRAILING_PAD_BYTES)
+        for b in range(OUTPUT_BUCKETS):
+            f.write(out_w[b].tobytes(order="C"))
+            f.write(struct.pack("<h", int(out_b[b])))
 
     written = os.path.getsize(out_path)
-    expected = ALIGNED_BYTES if pad_align32 else PAYLOAD_BYTES
-    assert written == expected, f"Expected {expected} bytes, wrote {written}"
+    assert written == PAYLOAD_BYTES, f"Expected {PAYLOAD_BYTES} bytes, wrote {written}"
     print(
-        f"Exported quantized NNUE to {out_path} ({written:,} bytes: "
-        f"{PAYLOAD_BYTES:,} payload"
-        + (f" + {TRAILING_PAD_BYTES} align32 pad)" if pad_align32 else ")")
+        f"Exported quantized NNUE to {out_path} "
+        f"({written:,} bytes = {PAYLOAD_I16_COUNT:,} i16, {OUTPUT_BUCKETS} buckets)"
     )
     return written
 
@@ -435,9 +505,9 @@ def evaluate_loss(
     total_sq_err = 0.0
     total_count = 0
     use_amp = amp_dtype is not None
-    for us_b, tgt_b in loader:
+    for us_b, bkt_b, tgt_b in loader:
         with torch.amp.autocast(device_type=loader.device.type, dtype=amp_dtype, enabled=use_amp):
-            logits = model.forward_logits(us_b)
+            logits = model.forward_logits(us_b, buckets=bkt_b)
         pred = torch.sigmoid(logits.float())
         err = pred - tgt_b
         total_sq_err += float((err * err).sum().item())
@@ -467,6 +537,7 @@ def save_checkpoint(
             "config": {
                 "input_size": INPUT_SIZE,
                 "hidden_size": HIDDEN_SIZE,
+                "output_buckets": OUTPUT_BUCKETS,
                 "qa": QA,
                 "qb": QB,
                 "scale": SCALE,
@@ -525,11 +596,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Cache dataset tensors in GPU VRAM when it fits (default: auto)",
     )
     ap.add_argument("--seed", type=int, default=42, help="Random seed")
-    ap.add_argument(
-        "--no-align-pad",
-        action="store_true",
-        help="Write raw 394,754-byte payload without 30-byte align(32) padding (not recommended for src/nnue.rs)",
-    )
     return ap
 
 
@@ -548,10 +614,13 @@ def main() -> None:
 
     gpu_desc = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     amp_desc = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
-    print(f"Device: {device} ({gpu_desc}) | Precision: {amp_desc} | Batch: {args.batch_size}")
+    print(
+        f"Arch: ({INPUT_SIZE}->{HIDDEN_SIZE})x2->{OUTPUT_BUCKETS} | "
+        f"Device: {device} ({gpu_desc}) | Precision: {amp_desc} | Batch: {args.batch_size}"
+    )
 
     paths = resolve_data_paths(args.data)
-    us_np, tgt_np = load_dataset(
+    us_np, bkt_np, tgt_np = load_dataset(
         paths,
         wdl_lambda=args.wdl_lambda,
         eval_scale=SCALE,
@@ -573,12 +642,13 @@ def main() -> None:
     val_idx = perm[n_train:]
     print(f"Split: {n_train:,} train / {n_val:,} val ({100.0 * n_val / n_total:.1f}% val)")
 
-    preload = should_preload_gpu(us_np, tgt_np, device, args.preload_gpu)
+    preload = should_preload_gpu(us_np, bkt_np, tgt_np, device, args.preload_gpu)
     if device.type == "cuda":
         print(f"Dataset placement: {'GPU VRAM (preloaded)' if preload else 'Pinned CPU RAM'}")
 
     train_loader = TensorBatcher(
         torch.from_numpy(us_np[train_idx]),
+        torch.from_numpy(bkt_np[train_idx]),
         torch.from_numpy(tgt_np[train_idx]),
         batch_size=args.batch_size,
         device=device,
@@ -588,6 +658,7 @@ def main() -> None:
     val_loader = (
         TensorBatcher(
             torch.from_numpy(us_np[val_idx]),
+            torch.from_numpy(bkt_np[val_idx]),
             torch.from_numpy(tgt_np[val_idx]),
             batch_size=args.batch_size,
             device=device,
@@ -599,7 +670,7 @@ def main() -> None:
     )
 
     # Free original unsplit numpy arrays
-    del us_np, tgt_np
+    del us_np, bkt_np, tgt_np
 
     model = SpikeNNUE().to(device)
     optimizer = torch.optim.AdamW(
@@ -635,12 +706,12 @@ def main() -> None:
         train_sq_err = 0.0
         train_count = 0
 
-        for us_b, tgt_b in train_loader:
+        for us_b, bkt_b, tgt_b in train_loader:
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(
                 device_type=device.type, dtype=amp_dtype, enabled=use_amp
             ):
-                logits = model.forward_logits(us_b)
+                logits = model.forward_logits(us_b, buckets=bkt_b)
             # Compute sigmoid + MSE loss in float32 for numerical stability
             pred = torch.sigmoid(logits.float())
             diff = pred - tgt_b
@@ -677,7 +748,7 @@ def main() -> None:
             best_val_loss = val_loss
             best_epoch = epoch
             save_checkpoint(ckpt_path, model, optimizer, scheduler, epoch, best_val_loss, args)
-            export_quantized(model, args.out, pad_align32=not args.no_align_pad)
+            export_quantized(model, args.out)
             marker = " *best*"
 
         print(
@@ -694,7 +765,7 @@ def main() -> None:
 
     # Ensure final output exists even if resumed after final epoch
     if not os.path.exists(args.out):
-        export_quantized(model, args.out, pad_align32=not args.no_align_pad)
+        export_quantized(model, args.out)
 
 
 if __name__ == "__main__":

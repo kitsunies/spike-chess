@@ -1,4 +1,5 @@
 //! Pure self-play data generator (`spike datagen`) for 100% from-scratch NNUE training.
+//! Supports distributed multi-machine clusters via `--seed <u64>`.
 //! Produces plain-text training lines: `<FEN> | <eval_cp_white_pov> | <wdl_white_pov>`
 
 use crate::board::Board;
@@ -25,7 +26,7 @@ impl Rng {
     }
 }
 
-pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: &str) {
+pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, seed: u64, out_path: &str) {
     if let Some(parent) = std::path::Path::new(out_path).parent()
         && !parent.as_os_str().is_empty()
     {
@@ -33,13 +34,13 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
     }
 
     let file = File::create(out_path).expect("failed to create datagen output file");
-    let writer = Arc::new(Mutex::new(BufWriter::new(file)));
+    let writer = Arc::new(Mutex::new(BufWriter::with_capacity(1 << 20, file)));
     let games_done = Arc::new(AtomicUsize::new(0));
     let positions_done = Arc::new(AtomicUsize::new(0));
     let start = Instant::now();
 
     println!(
-        "Starting Spike self-play datagen: games={games}, threads={threads}, nodes/move={nodes_per_move}, out={out_path}"
+        "Starting Spike self-play datagen: games={games}, threads={threads}, nodes/move={nodes_per_move}, seed={seed}, out={out_path}"
     );
 
     std::thread::scope(|scope| {
@@ -49,9 +50,13 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
             let positions_done = positions_done.clone();
 
             scope.spawn(move || {
-                let mut rng = Rng(0x9E37_79B9_7F4A_7C15u64 ^ ((tid as u64 + 1) * 0xBF58_476D_1CE4_E5B9));
+                let mut rng = Rng(
+                    0x9E37_79B9_7F4A_7C15u64
+                        ^ seed.wrapping_mul(0x94D0_49BB_1331_11EB)
+                        ^ ((tid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+                );
                 let tt = TranspositionTable::new_mb(16);
-                let mut searcher = Searcher::new(0); // Neutral contempt for clean training labels
+                let mut searcher = Searcher::new(0);
 
                 loop {
                     let g_idx = games_done.fetch_add(1, Ordering::Relaxed);
@@ -63,9 +68,10 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
                     searcher.clear_heuristics();
                     let mut board = Board::startpos();
 
-                    // Play 8 random legal opening plies for maximum opening diversity
+                    // Play 8-9 random legal opening plies for maximum opening diversity
+                    let open_plies = 8 + (rng.next() & 1) as usize;
                     let mut opening_ok = true;
-                    for _ in 0..8 {
+                    for _ in 0..open_plies {
                         let mut raw = MoveList::new();
                         generate_all(&board, &mut raw);
                         let mut legal = Vec::with_capacity(raw.len);
@@ -86,7 +92,6 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
                         continue;
                     }
 
-                    // Play out game with fixed node budget, recording quiet positions
                     let mut samples: Vec<(String, i32)> = Vec::with_capacity(128);
                     let mut win_streak = 0i32;
                     let mut draw_streak = 0i32;
@@ -124,8 +129,8 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
                             -res.score
                         };
 
-                        // Record quiet, non-check, non-mate positions after move 6
-                        if ply >= 4
+                        // Record quiet, non-check, non-mate positions
+                        if ply >= 2
                             && !board.in_check(board.side)
                             && !res.best_move.is_tactical()
                             && white_score.abs() < MATE_THRESHOLD - 100
@@ -133,7 +138,6 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
                             samples.push((board.to_fen(), white_score));
                         }
 
-                        // Adjudication for speed
                         if white_score.abs() >= 1000 {
                             win_streak += 1;
                             if win_streak >= 4 {
@@ -144,9 +148,9 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
                             win_streak = 0;
                         }
 
-                        if ply >= 60 && white_score.abs() <= 15 {
+                        if ply >= 55 && white_score.abs() <= 15 {
                             draw_streak += 1;
-                            if draw_streak >= 10 {
+                            if draw_streak >= 8 {
                                 wdl = 0.5;
                                 break;
                             }
@@ -164,7 +168,7 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, out_path: 
                         }
                         let total = positions_done.fetch_add(samples.len(), Ordering::Relaxed)
                             + samples.len();
-                        if (g_idx + 1) % 25 == 0 || g_idx + 1 == games {
+                        if (g_idx + 1) % 50 == 0 || g_idx + 1 == games {
                             let dt = start.elapsed().as_secs_f64();
                             println!(
                                 "Datagen: {}/{} games | {} positions ({:.0} pos/s)",

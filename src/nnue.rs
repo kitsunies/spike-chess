@@ -1,33 +1,40 @@
-//! Quantized Perspective NNUE: (768 -> 256)x2 -> 1 with SCReLU activation.
+//! Quantized Multi-Bucket Perspective NNUE: (768 -> 512)x2 -> 8 output buckets (SCReLU).
 //!
-//! Features:
-//! - True incremental AVX2 SIMD accumulator stack (O(1) make/unmake updates: ~5-8x faster than full refresh)
-//! - Quantized `i16` weights (QA = 255, QB = 64, SCALE = 400)
-//! - Loadable at runtime via `setoption name EvalFile value <path>`
+//! Architecture (Torch / Viridithas inspired):
+//! - Input: 768 features per perspective (2 colors x 6 piece types x 64 squares)
+//! - Feature Transformer: 768 -> 512 (`i16`, QA = 255), updated incrementally in O(1) via AVX2 SIMD
+//! - Activation: Squared Clipped ReLU (SCReLU): clamp(x, 0, QA)^2
+//! - Output Layer: 8 material-phase buckets (`(popcnt - 2) / 4`), quantized `i16` (QB = 64, SCALE = 400)
+//! - Supports runtime loading via UCI `EvalFile` OR compile-time embedding via `--features embed-nnue`.
 
 use crate::board::Board;
 use crate::search::MAX_PLY;
 use crate::types::{Color, Move, Piece, pop_lsb};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const INPUT_SIZE: usize = 768;
-pub const HIDDEN_SIZE: usize = 256;
+pub const HIDDEN_SIZE: usize = 512;
+pub const OUTPUT_BUCKETS: usize = 8;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
 pub const SCALE: i32 = 400;
+
+pub const PAYLOAD_I16_COUNT: usize =
+    INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (2 * HIDDEN_SIZE + 1);
+pub const PAYLOAD_BYTES: usize = PAYLOAD_I16_COUNT * 2;
 
 #[repr(C, align(32))]
 pub struct NnueNetwork {
     pub ft_weights: [[i16; HIDDEN_SIZE]; INPUT_SIZE],
     pub ft_bias: [i16; HIDDEN_SIZE],
-    pub out_weights: [[i16; HIDDEN_SIZE]; 2],
-    pub out_bias: i16,
+    pub out_weights: [[[i16; HIDDEN_SIZE]; 2]; OUTPUT_BUCKETS],
+    pub out_bias: [i16; OUTPUT_BUCKETS],
 }
 
 #[derive(Clone)]
 #[repr(C, align(32))]
 pub struct Accumulator {
-    pub vals: [[i16; HIDDEN_SIZE]; 2], // [White perspective, Black perspective]
+    pub vals: [[i16; HIDDEN_SIZE]; 2],
 }
 
 impl Default for Accumulator {
@@ -39,27 +46,26 @@ impl Default for Accumulator {
 }
 
 static LOADED_NET: RwLock<Option<Arc<NnueNetwork>>> = RwLock::new(None);
+#[cfg(feature = "embed-nnue")]
+static EMBEDDED_NET: OnceLock<Arc<NnueNetwork>> = OnceLock::new();
+#[cfg(not(feature = "embed-nnue"))]
+#[allow(dead_code)]
+static _UNUSED_ONCE: OnceLock<()> = OnceLock::new();
 
-pub fn get_network() -> Option<Arc<NnueNetwork>> {
-    LOADED_NET.read().ok()?.clone()
-}
-
-pub fn load_from_file(path: &str) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read NNUE file: {e}"))?;
-    let expected = (INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + 2 * HIDDEN_SIZE + 1) * 2;
-    if bytes.len() < expected {
+fn parse_bytes(bytes: &[u8]) -> Result<Arc<NnueNetwork>, String> {
+    if bytes.len() < PAYLOAD_BYTES {
         return Err(format!(
             "NNUE file too small: got {} bytes, expected at least {} bytes",
             bytes.len(),
-            expected
+            PAYLOAD_BYTES
         ));
     }
 
     let mut net = Box::new(NnueNetwork {
         ft_weights: [[0; HIDDEN_SIZE]; INPUT_SIZE],
         ft_bias: [0; HIDDEN_SIZE],
-        out_weights: [[0; HIDDEN_SIZE]; 2],
-        out_bias: 0,
+        out_weights: [[[0; HIDDEN_SIZE]; 2]; OUTPUT_BUCKETS],
+        out_bias: [0; OUTPUT_BUCKETS],
     });
 
     let mut off = 0usize;
@@ -71,21 +77,47 @@ pub fn load_from_file(path: &str) -> Result<(), String> {
 
     for i in 0..INPUT_SIZE {
         for j in 0..HIDDEN_SIZE {
-            net.ft_weights[i][j] = read_i16(&bytes, &mut off);
+            net.ft_weights[i][j] = read_i16(bytes, &mut off);
         }
     }
     for j in 0..HIDDEN_SIZE {
-        net.ft_bias[j] = read_i16(&bytes, &mut off);
+        net.ft_bias[j] = read_i16(bytes, &mut off);
     }
-    for p in 0..2 {
-        for j in 0..HIDDEN_SIZE {
-            net.out_weights[p][j] = read_i16(&bytes, &mut off);
+    for b in 0..OUTPUT_BUCKETS {
+        for p in 0..2 {
+            for j in 0..HIDDEN_SIZE {
+                net.out_weights[b][p][j] = read_i16(bytes, &mut off);
+            }
         }
+        net.out_bias[b] = read_i16(bytes, &mut off);
     }
-    net.out_bias = read_i16(&bytes, &mut off);
 
+    Ok(Arc::from(net))
+}
+
+pub fn get_network() -> Option<Arc<NnueNetwork>> {
+    if let Ok(guard) = LOADED_NET.read()
+        && let Some(ref net) = *guard
+    {
+        return Some(net.clone());
+    }
+    #[cfg(feature = "embed-nnue")]
+    {
+        let net = EMBEDDED_NET.get_or_init(|| {
+            const RAW: &[u8] = include_bytes!("../spike.nnue");
+            parse_bytes(RAW).expect("valid embedded spike.nnue")
+        });
+        return Some(net.clone());
+    }
+    #[cfg(not(feature = "embed-nnue"))]
+    None
+}
+
+pub fn load_from_file(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read NNUE file: {e}"))?;
+    let net = parse_bytes(&bytes)?;
     let mut guard = LOADED_NET.write().map_err(|_| "NNUE lock poisoned")?;
-    *guard = Some(Arc::from(net));
+    *guard = Some(net);
     Ok(())
 }
 
@@ -94,6 +126,11 @@ fn feature_index(perspective: usize, piece_color: usize, piece: usize, sq: usize
     let rel_color = if perspective == piece_color { 0 } else { 1 };
     let rel_sq = if perspective == 0 { sq } else { sq ^ 56 };
     rel_color * 384 + piece * 64 + rel_sq
+}
+
+#[inline(always)]
+pub fn output_bucket(piece_count: u32) -> usize {
+    ((piece_count.saturating_sub(2)) / 4).min((OUTPUT_BUCKETS - 1) as u32) as usize
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -106,7 +143,10 @@ unsafe fn vec_add_i16(dst: &mut [i16; HIDDEN_SIZE], delta: &[i16; HIDDEN_SIZE]) 
         while i < HIDDEN_SIZE {
             let a = _mm256_load_si256(dst.as_ptr().add(i) as *const __m256i);
             let b = _mm256_load_si256(delta.as_ptr().add(i) as *const __m256i);
-            _mm256_store_si256(dst.as_mut_ptr().add(i) as *mut __m256i, _mm256_add_epi16(a, b));
+            _mm256_store_si256(
+                dst.as_mut_ptr().add(i) as *mut __m256i,
+                _mm256_add_epi16(a, b),
+            );
             i += 16;
         }
     }
@@ -122,7 +162,10 @@ unsafe fn vec_sub_i16(dst: &mut [i16; HIDDEN_SIZE], delta: &[i16; HIDDEN_SIZE]) 
         while i < HIDDEN_SIZE {
             let a = _mm256_load_si256(dst.as_ptr().add(i) as *const __m256i);
             let b = _mm256_load_si256(delta.as_ptr().add(i) as *const __m256i);
-            _mm256_store_si256(dst.as_mut_ptr().add(i) as *mut __m256i, _mm256_sub_epi16(a, b));
+            _mm256_store_si256(
+                dst.as_mut_ptr().add(i) as *mut __m256i,
+                _mm256_sub_epi16(a, b),
+            );
             i += 16;
         }
     }
@@ -220,19 +263,27 @@ unsafe fn screlu_dot_avx2(acc: &[i16; HIDDEN_SIZE], weights: &[i16; HIDDEN_SIZE]
     unsafe {
         let zero = _mm256_setzero_si256();
         let max_v = _mm256_set1_epi16(QA as i16);
-        let mut sum = _mm256_setzero_si256();
+        let mut sum0 = _mm256_setzero_si256();
+        let mut sum1 = _mm256_setzero_si256();
 
         let mut i = 0;
         while i < HIDDEN_SIZE {
-            let a = _mm256_load_si256(acc.as_ptr().add(i) as *const __m256i);
-            let w = _mm256_load_si256(weights.as_ptr().add(i) as *const __m256i);
-            let clamped = _mm256_min_epi16(_mm256_max_epi16(a, zero), max_v);
-            let prod = _mm256_mullo_epi16(clamped, w);
-            let sq_acc = _mm256_madd_epi16(clamped, prod);
-            sum = _mm256_add_epi32(sum, sq_acc);
-            i += 16;
+            let a0 = _mm256_load_si256(acc.as_ptr().add(i) as *const __m256i);
+            let w0 = _mm256_load_si256(weights.as_ptr().add(i) as *const __m256i);
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), max_v);
+            let p0 = _mm256_mullo_epi16(c0, w0);
+            sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(c0, p0));
+
+            let a1 = _mm256_load_si256(acc.as_ptr().add(i + 16) as *const __m256i);
+            let w1 = _mm256_load_si256(weights.as_ptr().add(i + 16) as *const __m256i);
+            let c1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), max_v);
+            let p1 = _mm256_mullo_epi16(c1, w1);
+            sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(c1, p1));
+
+            i += 32;
         }
 
+        let sum = _mm256_add_epi32(sum0, sum1);
         let lo = _mm256_castsi256_si128(sum);
         let hi = _mm256_extracti128_si256(sum, 1);
         let s128 = _mm_add_epi32(lo, hi);
@@ -256,7 +307,8 @@ fn screlu_dot_scalar(acc: &[i16; HIDDEN_SIZE], weights: &[i16; HIDDEN_SIZE]) -> 
 }
 
 #[inline]
-fn eval_from_acc(acc: &Accumulator, net: &NnueNetwork, side: Color) -> i32 {
+fn eval_from_acc(acc: &Accumulator, net: &NnueNetwork, side: Color, piece_count: u32) -> i32 {
+    let bucket = output_bucket(piece_count);
     let (us_acc, them_acc) = if side == Color::White {
         (&acc.vals[0], &acc.vals[1])
     } else {
@@ -264,17 +316,16 @@ fn eval_from_acc(acc: &Accumulator, net: &NnueNetwork, side: Color) -> i32 {
     };
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     let sum = unsafe {
-        screlu_dot_avx2(us_acc, &net.out_weights[0])
-            + screlu_dot_avx2(them_acc, &net.out_weights[1])
+        screlu_dot_avx2(us_acc, &net.out_weights[bucket][0])
+            + screlu_dot_avx2(them_acc, &net.out_weights[bucket][1])
     };
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    let sum = screlu_dot_scalar(us_acc, &net.out_weights[0])
-        + screlu_dot_scalar(them_acc, &net.out_weights[1]);
+    let sum = screlu_dot_scalar(us_acc, &net.out_weights[bucket][0])
+        + screlu_dot_scalar(them_acc, &net.out_weights[bucket][1]);
 
-    (sum / QA + net.out_bias as i32) * SCALE / (QA * QB)
+    (sum / QA + net.out_bias[bucket] as i32) * SCALE / (QA * QB)
 }
 
-/// Per-thread incremental NNUE accumulator stack (zero allocations during search).
 #[allow(dead_code)]
 pub struct NnueState {
     net: Option<Arc<NnueNetwork>>,
@@ -315,7 +366,6 @@ impl NnueState {
         self.net.is_some()
     }
 
-    /// Call right BEFORE `board.make_move(m)` with the moving piece & captured piece.
     #[inline]
     pub fn push_move(&mut self, board: &Board, m: Move) {
         let Some(ref net) = self.net else { return };
@@ -332,7 +382,6 @@ impl NnueState {
         let flags = m.flags();
         let moved = board.mailbox[from];
 
-        // Remove captured piece
         if flags == Move::FLAG_EP_CAPTURE {
             let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
             sub_feature(acc, net, them_i, Piece::Pawn.index(), cap_sq);
@@ -343,7 +392,6 @@ impl NnueState {
             }
         }
 
-        // Move/promote own piece
         let dest_piece = if m.is_promotion() {
             m.promo_piece()
         } else {
@@ -351,7 +399,6 @@ impl NnueState {
         };
         move_feature(acc, net, us_i, moved.index(), from, dest_piece.index(), to);
 
-        // Castling rook move
         if flags == Move::FLAG_KING_CASTLE {
             let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
             move_feature(acc, net, us_i, Piece::Rook.index(), rf, Piece::Rook.index(), rt);
@@ -371,13 +418,17 @@ impl NnueState {
     }
 
     #[inline(always)]
-    pub fn evaluate(&self, side: Color) -> Option<i32> {
+    pub fn evaluate(&self, board: &Board) -> Option<i32> {
         let net = self.net.as_ref()?;
-        Some(eval_from_acc(&self.stack[self.ply], net, side))
+        Some(eval_from_acc(
+            &self.stack[self.ply],
+            net,
+            board.side,
+            board.occ().count_ones(),
+        ))
     }
 }
 
-/// Stateless full-board NNUE evaluation (for `eval` UCI command and fallback).
 pub fn evaluate_nnue(board: &Board) -> Option<i32> {
     let net = get_network()?;
     let mut acc = Accumulator {
@@ -392,5 +443,5 @@ pub fn evaluate_nnue(board: &Board) -> Option<i32> {
             }
         }
     }
-    Some(eval_from_acc(&acc, &net, board.side))
+    Some(eval_from_acc(&acc, &net, board.side, board.occ().count_ones()))
 }
