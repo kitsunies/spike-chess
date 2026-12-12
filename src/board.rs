@@ -14,6 +14,7 @@ pub struct UndoState {
     pub halfmove: u16,
     pub hash: u64,
     pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
 }
 
 #[derive(Clone)]
@@ -28,6 +29,7 @@ pub struct Board {
     pub fullmove: u16,
     pub hash: u64,
     pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
     pub history: Vec<UndoState>,
 }
 
@@ -48,6 +50,7 @@ impl Board {
             fullmove: 1,
             hash: 0,
             pawn_hash: 0,
+            non_pawn_hash: [0; 2],
             history: Vec::with_capacity(512),
         };
 
@@ -124,6 +127,7 @@ impl Board {
 
         b.hash = b.compute_hash();
         b.pawn_hash = b.compute_pawn_hash();
+        b.non_pawn_hash = b.compute_non_pawn_hashes();
         Ok(b)
     }
 
@@ -272,6 +276,22 @@ impl Board {
         h
     }
 
+    pub fn compute_non_pawn_hashes(&self) -> [u64; 2] {
+        let z = zobrist::keys();
+        let mut h = [0u64; 2];
+        for c in 0..2 {
+            for p in 1..6 {
+                let mut bb = self.pieces[p] & self.colors[c];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    bb &= bb - 1;
+                    h[c] ^= z.piece[c][p][sq];
+                }
+            }
+        }
+        h
+    }
+
     /// True if `sq` is attacked by any piece of `by_color`.
     #[inline(always)]
     pub fn is_sq_attacked(&self, sq: usize, by_color: Color) -> bool {
@@ -339,10 +359,12 @@ impl Board {
             halfmove: self.halfmove,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
         });
 
         let mut h = self.hash;
         let mut ph = self.pawn_hash;
+        let mut nph = self.non_pawn_hash;
         if self.ep_sq < 64 {
             h ^= z.ep_file[(self.ep_sq & 7) as usize];
             self.ep_sq = 64;
@@ -367,6 +389,8 @@ impl Board {
             h ^= k;
             if captured == Piece::Pawn {
                 ph ^= k;
+            } else {
+                nph[them_i] ^= k;
             }
         }
 
@@ -375,8 +399,10 @@ impl Board {
             self.remove_piece(us, Piece::Pawn, from);
             self.put_piece(us, promo, to);
             let pk = z.piece[us_i][Piece::Pawn.index()][from];
-            h ^= pk ^ z.piece[us_i][promo.index()][to];
+            let prk = z.piece[us_i][promo.index()][to];
+            h ^= pk ^ prk;
             ph ^= pk;
+            nph[us_i] ^= prk;
         } else {
             self.move_piece(us, moved, from, to);
             let kf = z.piece[us_i][moved.index()][from];
@@ -384,6 +410,8 @@ impl Board {
             h ^= kf ^ kt;
             if moved == Piece::Pawn {
                 ph ^= kf ^ kt;
+            } else {
+                nph[us_i] ^= kf ^ kt;
             }
 
             match flags {
@@ -395,14 +423,18 @@ impl Board {
                 Move::FLAG_KING_CASTLE => {
                     let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
                     self.move_piece(us, Piece::Rook, rf, rt);
-                    h ^= z.piece[us_i][Piece::Rook.index()][rf]
+                    let rk = z.piece[us_i][Piece::Rook.index()][rf]
                         ^ z.piece[us_i][Piece::Rook.index()][rt];
+                    h ^= rk;
+                    nph[us_i] ^= rk;
                 }
                 Move::FLAG_QUEEN_CASTLE => {
                     let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
                     self.move_piece(us, Piece::Rook, rf, rt);
-                    h ^= z.piece[us_i][Piece::Rook.index()][rf]
+                    let rk = z.piece[us_i][Piece::Rook.index()][rf]
                         ^ z.piece[us_i][Piece::Rook.index()][rt];
+                    h ^= rk;
+                    nph[us_i] ^= rk;
                 }
                 _ => {}
             }
@@ -413,6 +445,7 @@ impl Board {
         h ^= z.side;
         self.hash = h;
         self.pawn_hash = ph;
+        self.non_pawn_hash = nph;
 
         if us == Color::Black {
             self.fullmove += 1;
@@ -472,6 +505,7 @@ impl Board {
         self.halfmove = undo.halfmove;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
     }
 
     #[inline]
@@ -484,6 +518,7 @@ impl Board {
             halfmove: self.halfmove,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
         });
         if self.ep_sq < 64 {
             self.hash ^= z.ep_file[(self.ep_sq & 7) as usize];
@@ -503,6 +538,7 @@ impl Board {
         self.halfmove = undo.halfmove;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
     }
 
     #[inline]

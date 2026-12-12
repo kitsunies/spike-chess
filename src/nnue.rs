@@ -445,3 +445,51 @@ pub fn evaluate_nnue(board: &Board) -> Option<i32> {
     }
     Some(eval_from_acc(&acc, &net, board.side, board.occ().count_ones()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::generate_all;
+    use crate::types::MoveList;
+
+    fn verify_incremental_rec(board: &mut Board, state: &mut NnueState, depth: u32) -> usize {
+        let inc = state.evaluate(board).unwrap();
+        let fresh = evaluate_nnue(board).unwrap();
+        assert_eq!(inc, fresh, "Incremental NNUE mismatch on FEN {}", board.to_fen());
+        if depth == 0 {
+            return 1;
+        }
+        let mut list = MoveList::new();
+        generate_all(board, &mut list);
+        let mut count = 1;
+        for &m in list.as_slice() {
+            state.push_move(board, m);
+            if board.make_move(m) {
+                count += verify_incremental_rec(board, state, depth - 1);
+                board.unmake_move(m);
+            }
+            state.pop_move();
+        }
+        count
+    }
+
+    #[test]
+    fn incremental_matches_fresh_across_tricky_positions() {
+        if load_from_file("spike_gen1.nnue").is_err() {
+            return;
+        }
+        let fens = [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ];
+        let mut total = 0;
+        for fen in fens {
+            let mut b = Board::from_fen(fen).unwrap();
+            let mut st = NnueState::new();
+            st.refresh(&b);
+            total += verify_incremental_rec(&mut b, &mut st, 2);
+        }
+        println!("Verified {total} incremental NNUE positions with 0 cp drift!");
+    }
+}

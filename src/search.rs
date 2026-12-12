@@ -15,7 +15,7 @@ use std::time::Instant;
 pub const MAX_PLY: usize = 128;
 const INF: i32 = 32_000;
 const HISTORY_MAX: i32 = 16_384;
-const CORR_SIZE: usize = 8_192;
+const CORR_SIZE: usize = 4_096;
 const CORR_MASK: usize = CORR_SIZE - 1;
 const CORR_SCALE: i32 = 256;
 const CORR_MAX: i32 = CORR_SCALE * 32;
@@ -72,6 +72,7 @@ pub struct Searcher {
     pub nodes: u64,
     pub seldepth: usize,
     pub contempt: i32,
+    pub nnue_blend: i32, // 0..=100 (100 = pure NNUE when loaded, 0 = pure classical)
     pub thread_id: usize,
     start_time: Instant,
     limits: SearchLimits,
@@ -80,10 +81,11 @@ pub struct Searcher {
     killers: [[Move; 2]; MAX_PLY],
     history: [[[i32; 64]; 64]; 2],
     cap_history: [[[i32; 6]; 64]; 6],
-    // Compact 1-ply continuation history: [prev_piece][prev_to][cur_to] (~48KB, fits in L2 cache!)
-    conthist: Box<[[[i16; 64]; 64]; 6]>,
-    // Correction history keyed by pawn hash: [side][pawn_hash & mask] (64KB)
+    // Compact 1-ply continuation history: [prev_piece][prev_to][cur_to] (48KB, L2-resident!)
+    conthist1: Box<[[[i16; 64]; 64]; 6]>,
+    // Correction histories: pawn + white/black non-pawn (compact L2-resident!)
     pawn_corr: Box<[[i32; CORR_SIZE]; 2]>,
+    non_pawn_corr: Box<[[[i32; CORR_SIZE]; 2]; 2]>,
     countermoves: [[Move; 64]; 64],
     pv_table: [[Move; MAX_PLY]; MAX_PLY],
     pv_len: [usize; MAX_PLY],
@@ -103,6 +105,7 @@ impl Searcher {
             nodes: 0,
             seldepth: 0,
             contempt,
+            nnue_blend: 100,
             thread_id: 0,
             start_time: Instant::now(),
             limits: SearchLimits::default(),
@@ -111,8 +114,9 @@ impl Searcher {
             killers: [[Move::NULL; 2]; MAX_PLY],
             history: [[[0; 64]; 64]; 2],
             cap_history: [[[0; 6]; 64]; 6],
-            conthist: Box::new([[[0i16; 64]; 64]; 6]),
+            conthist1: Box::new([[[0i16; 64]; 64]; 6]),
             pawn_corr: Box::new([[0i32; CORR_SIZE]; 2]),
+            non_pawn_corr: Box::new([[[0i32; CORR_SIZE]; 2]; 2]),
             countermoves: [[Move::NULL; 64]; 64],
             pv_table: [[Move::NULL; MAX_PLY]; MAX_PLY],
             pv_len: [0; MAX_PLY],
@@ -135,13 +139,17 @@ impl Searcher {
         self.killers = [[Move::NULL; 2]; MAX_PLY];
         self.history = [[[0; 64]; 64]; 2];
         self.cap_history = [[[0; 6]; 64]; 6];
-        for a in self.conthist.iter_mut() {
+        for a in self.conthist1.iter_mut() {
             for b in a.iter_mut() {
                 b.fill(0);
             }
         }
         self.pawn_corr[0].fill(0);
         self.pawn_corr[1].fill(0);
+        for s in 0..2 {
+            self.non_pawn_corr[s][0].fill(0);
+            self.non_pawn_corr[s][1].fill(0);
+        }
         self.countermoves = [[Move::NULL; 64]; 64];
     }
 
@@ -160,7 +168,7 @@ impl Searcher {
                 }
             }
         }
-        for a in self.conthist.iter_mut() {
+        for a in self.conthist1.iter_mut() {
             for b in a.iter_mut() {
                 for x in b.iter_mut() {
                     *x /= 2;
@@ -171,26 +179,64 @@ impl Searcher {
 
     #[inline(always)]
     fn raw_eval(&mut self, board: &Board) -> i32 {
-        #[cfg(feature = "nnue")]
-        if let Some(s) = self.nnue.evaluate(board) {
-            return s;
+        let mut score = {
+            #[cfg(feature = "nnue")]
+            {
+                if self.nnue_blend > 0
+                    && let Some(nn) = self.nnue.evaluate(board)
+                {
+                    if self.nnue_blend >= 100 {
+                        nn
+                    } else {
+                        let cl = evaluate_classical(board, &mut self.pawn_table);
+                        (nn * self.nnue_blend + cl * (100 - self.nnue_blend)) / 100
+                    }
+                } else {
+                    evaluate_classical(board, &mut self.pawn_table)
+                }
+            }
+            #[cfg(not(feature = "nnue"))]
+            {
+                evaluate_classical(board, &mut self.pawn_table)
+            }
+        };
+        // 50-move rule damping (avoids walking into 50-move draws when winning)
+        if board.halfmove > 12 {
+            let scale = (200 - board.halfmove as i32).max(100);
+            score = (score * scale) / 200;
         }
-        evaluate_classical(board, &mut self.pawn_table)
+        score
+    }
+
+    #[inline(always)]
+    fn corr_delta(&self, board: &Board) -> i32 {
+        let s = board.side.index();
+        let pc = self.pawn_corr[s][(board.pawn_hash as usize) & CORR_MASK];
+        let wnc = self.non_pawn_corr[s][0][(board.non_pawn_hash[0] as usize) & CORR_MASK];
+        let bnc = self.non_pawn_corr[s][1][(board.non_pawn_hash[1] as usize) & CORR_MASK];
+        (pc * 2 + wnc + bnc) / (CORR_SCALE * 3)
     }
 
     #[inline(always)]
     fn corrected_eval(&mut self, board: &Board) -> i32 {
         let raw = self.raw_eval(board);
-        let corr = self.pawn_corr[board.side.index()][(board.pawn_hash as usize) & CORR_MASK];
-        (raw + corr / CORR_SCALE).clamp(-MATE_THRESHOLD + 100, MATE_THRESHOLD - 100)
+        (raw + self.corr_delta(board)).clamp(-MATE_THRESHOLD + 100, MATE_THRESHOLD - 100)
     }
 
     #[inline(always)]
     fn update_corr_hist(&mut self, board: &Board, diff: i32, depth: i32) {
         let weight = (depth + 1).min(16);
-        let entry = &mut self.pawn_corr[board.side.index()][(board.pawn_hash as usize) & CORR_MASK];
         let scaled_diff = (diff * CORR_SCALE).clamp(-CORR_MAX, CORR_MAX);
-        *entry = ((*entry * (256 - weight) + scaled_diff * weight) / 256).clamp(-CORR_MAX, CORR_MAX);
+        let s = board.side.index();
+
+        let p_slot = &mut self.pawn_corr[s][(board.pawn_hash as usize) & CORR_MASK];
+        *p_slot = ((*p_slot * (256 - weight) + scaled_diff * weight) / 256).clamp(-CORR_MAX, CORR_MAX);
+
+        let w_slot = &mut self.non_pawn_corr[s][0][(board.non_pawn_hash[0] as usize) & CORR_MASK];
+        *w_slot = ((*w_slot * (256 - weight) + scaled_diff * weight) / 256).clamp(-CORR_MAX, CORR_MAX);
+
+        let b_slot = &mut self.non_pawn_corr[s][1][(board.non_pawn_hash[1] as usize) & CORR_MASK];
+        *b_slot = ((*b_slot * (256 - weight) + scaled_diff * weight) / 256).clamp(-CORR_MAX, CORR_MAX);
     }
 
     #[inline(always)]
@@ -264,7 +310,7 @@ impl Searcher {
             let pp = self.move_piece_stack[ply - 1];
             if pp != Piece::None {
                 let pt = self.move_to_stack[ply - 1];
-                let entry = &mut self.conthist[pp.index()][pt][to];
+                let entry = &mut self.conthist1[pp.index()][pt][to];
                 let v = *entry as i32;
                 *entry = (v + clamped - (v * clamped.abs()) / HISTORY_MAX)
                     .clamp(-HISTORY_MAX, HISTORY_MAX) as i16;
@@ -277,7 +323,7 @@ impl Searcher {
         if ply >= 1 {
             let pp = self.move_piece_stack[ply - 1];
             if pp != Piece::None {
-                return self.conthist[pp.index()][self.move_to_stack[ply - 1]][to] as i32;
+                return self.conthist1[pp.index()][self.move_to_stack[ply - 1]][to] as i32;
             }
         }
         0
@@ -601,7 +647,7 @@ impl Searcher {
         }
 
         if depth <= 0 {
-            return self.quiesce(board, alpha, beta, ply);
+            return self.quiesce(board, tt, alpha, beta, ply);
         }
 
         self.nodes += 1;
@@ -636,8 +682,7 @@ impl Searcher {
         let static_eval = if in_check {
             -INF
         } else {
-            let corr = self.pawn_corr[board.side.index()][(board.pawn_hash as usize) & CORR_MASK];
-            (raw_static + corr / CORR_SCALE).clamp(-MATE_THRESHOLD + 100, MATE_THRESHOLD - 100)
+            (raw_static + self.corr_delta(board)).clamp(-MATE_THRESHOLD + 100, MATE_THRESHOLD - 100)
         };
 
         self.eval_stack[ply] = static_eval;
@@ -655,7 +700,7 @@ impl Searcher {
 
             // Razoring
             if depth <= 2 && static_eval + 240 * depth <= alpha {
-                let q = self.quiesce(board, alpha, beta, ply);
+                let q = self.quiesce(board, tt, alpha, beta, ply);
                 if q <= alpha {
                     return q;
                 }
@@ -708,7 +753,7 @@ impl Searcher {
                     self.move_piece_stack[ply] = moved;
                     self.move_to_stack[ply] = cm.to_sq();
                     tt.prefetch(board.hash);
-                    let mut pc_score = -self.quiesce(board, -pc_beta, -pc_beta + 1, ply + 1);
+                    let mut pc_score = -self.quiesce(board, tt, -pc_beta, -pc_beta + 1, ply + 1);
                     if pc_score >= pc_beta {
                         pc_score = -self.negamax(
                             board,
@@ -1008,7 +1053,14 @@ impl Searcher {
         best_score
     }
 
-    fn quiesce(&mut self, board: &mut Board, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+    fn quiesce(
+        &mut self,
+        board: &mut Board,
+        tt: &TranspositionTable,
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+    ) -> i32 {
         if ply > self.seldepth {
             self.seldepth = ply;
         }
@@ -1017,13 +1069,32 @@ impl Searcher {
         }
         self.nodes += 1;
 
-        let stand_pat = self.raw_eval(board);
+        let is_pv = beta - alpha > 1;
+        let mut tt_move = Move::NULL;
+        let mut tt_eval = None;
+        if let Some(entry) = tt.probe(board.hash) {
+            tt_move = entry.best_move;
+            tt_eval = Some(entry.static_eval as i32);
+            if !is_pv {
+                let tt_score = score_from_tt(entry.score as i32, ply);
+                match entry.bound {
+                    BOUND_EXACT => return tt_score,
+                    BOUND_LOWER if tt_score >= beta => return tt_score,
+                    BOUND_UPPER if tt_score <= alpha => return tt_score,
+                    _ => {}
+                }
+            }
+        }
+
+        let raw_eval = tt_eval.unwrap_or_else(|| self.raw_eval(board));
+        let stand_pat = raw_eval;
         if ply >= MAX_PLY - 1 {
             return stand_pat;
         }
         if stand_pat >= beta {
-            return beta;
+            return stand_pat;
         }
+        let orig_alpha = alpha;
         if stand_pat > alpha {
             alpha = stand_pat;
         }
@@ -1033,7 +1104,9 @@ impl Searcher {
         let mut scores = [0i32; 256];
         for i in 0..list.len {
             let m = list.moves[i];
-            if m.is_promotion() {
+            if m == tt_move {
+                scores[i] = 2_000_000;
+            } else if m.is_promotion() {
                 scores[i] = 1_000_000;
             } else {
                 let victim = if m.is_ep() {
@@ -1045,6 +1118,9 @@ impl Searcher {
                 scores[i] = SEE_VAL[victim.index()] * 10 - SEE_VAL[attacker.index()];
             }
         }
+
+        let mut best_score = stand_pat;
+        let mut best_move = Move::NULL;
 
         for i in 0..list.len {
             let m = Self::pick_next(&mut list, &mut scores, i);
@@ -1066,21 +1142,35 @@ impl Searcher {
             if !self.make_search_move(board, m) {
                 continue;
             }
-            let score = -self.quiesce(board, -beta, -alpha, ply + 1);
+            tt.prefetch(board.hash);
+            let score = -self.quiesce(board, tt, -beta, -alpha, ply + 1);
             self.unmake_search_move(board, m);
 
             if self.stop_flag {
                 return 0;
             }
-            if score >= beta {
-                return beta;
-            }
-            if score > alpha {
-                alpha = score;
+            if score > best_score {
+                best_score = score;
+                best_move = m;
+                if score > alpha {
+                    alpha = score;
+                    if score >= beta {
+                        break;
+                    }
+                }
             }
         }
 
-        alpha
+        let bound = if best_score >= beta {
+            BOUND_LOWER
+        } else if best_score > orig_alpha {
+            BOUND_EXACT
+        } else {
+            BOUND_UPPER
+        };
+        tt.store(board.hash, best_move, best_score, raw_eval, 0, bound, ply);
+
+        best_score
     }
 }
 
@@ -1107,9 +1197,11 @@ pub fn search_smp(
             h_limits.silent = true;
             let shared_stop = stop_flag.clone();
             let contempt = main_searcher.contempt;
+            let nnue_blend = main_searcher.nnue_blend;
 
             scope.spawn(move || {
                 let mut helper = Searcher::new(contempt);
+                helper.nnue_blend = nnue_blend;
                 helper.thread_id = tid;
                 helper.set_external_stop(shared_stop);
                 helper.search(&mut b_clone, tt, h_limits);

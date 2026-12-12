@@ -7,6 +7,8 @@ mod movegen;
 #[cfg(feature = "nnue")]
 mod nnue;
 mod search;
+#[cfg(feature = "nnue")]
+mod trainer;
 mod tt;
 mod types;
 mod uci;
@@ -62,6 +64,62 @@ fn main() {
                     i += 1;
                 }
                 datagen::run_datagen(games, threads, nodes, seed, &out);
+                return;
+            }
+            #[cfg(feature = "nnue")]
+            "train" => {
+                let mut data: Vec<String> = Vec::new();
+                let mut out = "spike.nnue".to_string();
+                let mut epochs = 20usize;
+                let mut threads = 16usize;
+                let mut batch = 16384usize;
+                let mut lr = 0.002f32;
+                let mut wdl = 0.5f32;
+                let mut max_samples = 0usize;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--data" if i + 1 < args.len() => {
+                            data.push(args[i + 1].clone());
+                            i += 1;
+                        }
+                        "--out" if i + 1 < args.len() => {
+                            out = args[i + 1].clone();
+                            i += 1;
+                        }
+                        "--epochs" if i + 1 < args.len() => {
+                            epochs = args[i + 1].parse().unwrap_or(epochs);
+                            i += 1;
+                        }
+                        "--threads" if i + 1 < args.len() => {
+                            threads = args[i + 1].parse().unwrap_or(threads);
+                            i += 1;
+                        }
+                        "--batch" if i + 1 < args.len() => {
+                            batch = args[i + 1].parse().unwrap_or(batch);
+                            i += 1;
+                        }
+                        "--lr" if i + 1 < args.len() => {
+                            lr = args[i + 1].parse().unwrap_or(lr);
+                            i += 1;
+                        }
+                        "--wdl" if i + 1 < args.len() => {
+                            wdl = args[i + 1].parse().unwrap_or(wdl);
+                            i += 1;
+                        }
+                        "--max-samples" if i + 1 < args.len() => {
+                            max_samples = args[i + 1].parse().unwrap_or(max_samples);
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if data.is_empty() {
+                    eprintln!("Usage: spike train --data <file1> [--data <file2>] --out spike.nnue --epochs 20 --threads 24");
+                    std::process::exit(1);
+                }
+                trainer::run_train(&data, &out, epochs, threads, batch, lr, wdl, max_samples);
                 return;
             }
             _ => {}

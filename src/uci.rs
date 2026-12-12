@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const ENGINE_NAME: &str = "Spike";
-pub const ENGINE_VERSION: &str = "0.3.0";
+pub const ENGINE_VERSION: &str = "0.4.1";
 
 const BENCH_FENS: &[&str] = &[
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -160,7 +160,10 @@ pub fn uci_loop() {
                 println!("option name Move Overhead type spin default 25 min 0 max 2000");
                 println!("option name OwnBook type check default false");
                 #[cfg(feature = "nnue")]
-                println!("option name EvalFile type string default <empty>");
+                {
+                    println!("option name EvalFile type string default <empty>");
+                    println!("option name NnueBlend type spin default 100 min 0 max 100");
+                }
                 println!("uciok");
                 let _ = stdout.flush();
             }
@@ -216,6 +219,12 @@ pub fn uci_loop() {
                                     Ok(()) => println!("info string Loaded NNUE from {val}"),
                                     Err(e) => println!("info string NNUE load error: {e}"),
                                 }
+                            }
+                        }
+                        #[cfg(feature = "nnue")]
+                        "nnueblend" => {
+                            if let Ok(b) = val.parse::<i32>() {
+                                searcher.nnue_blend = b.clamp(0, 100);
                             }
                         }
                         _ => {}
