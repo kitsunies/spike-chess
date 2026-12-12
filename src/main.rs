@@ -1,6 +1,7 @@
 mod attacks;
 mod board;
 mod book;
+mod bookgen;
 mod datagen;
 mod eval;
 mod movegen;
@@ -147,6 +148,99 @@ fn main() {
                     king_buckets,
                     max_samples,
                 );
+                return;
+            }
+            "build-book" => {
+                let mut side = "both".to_string();
+                let mut out = "nets/fortress.book".to_string();
+                let mut threads = 8usize;
+                let mut nodes = 150_000u64;
+                let mut opp_nodes = 8_000u64;
+                let mut max_ply = 18usize;
+                let mut max_entries = 8_000usize;
+                let mut hash_mb = 512usize;
+                let mut evalfile: Option<String> = None;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--side" if i + 1 < args.len() => {
+                            side = args[i + 1].clone();
+                            i += 1;
+                        }
+                        "--out" if i + 1 < args.len() => {
+                            out = args[i + 1].clone();
+                            i += 1;
+                        }
+                        "--threads" if i + 1 < args.len() => {
+                            threads = args[i + 1].parse().unwrap_or(threads);
+                            i += 1;
+                        }
+                        "--nodes" if i + 1 < args.len() => {
+                            nodes = args[i + 1].parse().unwrap_or(nodes);
+                            i += 1;
+                        }
+                        "--opp-nodes" if i + 1 < args.len() => {
+                            opp_nodes = args[i + 1].parse().unwrap_or(opp_nodes);
+                            i += 1;
+                        }
+                        "--max-ply" if i + 1 < args.len() => {
+                            max_ply = args[i + 1].parse().unwrap_or(max_ply);
+                            i += 1;
+                        }
+                        "--max-entries" if i + 1 < args.len() => {
+                            max_entries = args[i + 1].parse().unwrap_or(max_entries);
+                            i += 1;
+                        }
+                        "--hash" if i + 1 < args.len() => {
+                            hash_mb = args[i + 1].parse().unwrap_or(hash_mb);
+                            i += 1;
+                        }
+                        "--evalfile" if i + 1 < args.len() => {
+                            evalfile = Some(args[i + 1].clone());
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                #[cfg(feature = "nnue")]
+                if let Some(ref ef) = evalfile {
+                    nnue::load_from_file(ef).expect("failed to load --evalfile for build-book");
+                    println!("Loaded NNUE for build-book: {ef}");
+                }
+                #[cfg(not(feature = "nnue"))]
+                let _ = evalfile;
+                bookgen::run_build_book(
+                    &side,
+                    &out,
+                    threads,
+                    nodes,
+                    opp_nodes,
+                    max_ply,
+                    max_entries,
+                    hash_mb,
+                );
+                return;
+            }
+            "merge-book" => {
+                let mut inputs: Vec<String> = Vec::new();
+                let mut out = "nets/fortress.book".to_string();
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--in" if i + 1 < args.len() => {
+                            inputs.push(args[i + 1].clone());
+                            i += 1;
+                        }
+                        "--out" if i + 1 < args.len() => {
+                            out = args[i + 1].clone();
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                bookgen::run_merge_book(&inputs, &out);
                 return;
             }
             _ => {}

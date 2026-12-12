@@ -136,7 +136,8 @@ pub fn uci_loop() {
     let mut tt = TranspositionTable::new_mb(64);
     let mut contempt = 15i32;
     let mut move_overhead_ms = 25u128;
-    let mut own_book = false;
+    let mut own_book = true;
+    let mut game_seed = 0u64;
     let mut threads = 1usize;
 
     let mut searcher = Searcher::new(contempt);
@@ -158,7 +159,8 @@ pub fn uci_loop() {
                 println!("option name Threads type spin default 1 min 1 max 16");
                 println!("option name Contempt type spin default 15 min -100 max 100");
                 println!("option name Move Overhead type spin default 25 min 0 max 2000");
-                println!("option name OwnBook type check default false");
+                println!("option name OwnBook type check default true");
+                println!("option name BookFile type string default <empty>");
                 #[cfg(feature = "nnue")]
                 {
                     println!("option name EvalFile type string default <empty>");
@@ -178,6 +180,7 @@ pub fn uci_loop() {
                 searcher.clear_heuristics();
                 board = Board::startpos();
                 move_history_uci.clear();
+                game_seed = game_seed.wrapping_add(1);
             }
             "setoption" => {
                 if let Some(name_pos) = tokens.iter().position(|&t| t == "name") {
@@ -211,6 +214,14 @@ pub fn uci_loop() {
                         }
                         "ownbook" => {
                             own_book = val.eq_ignore_ascii_case("true");
+                        }
+                        "bookfile" => {
+                            if !val.is_empty() && val != "<empty>" {
+                                match book::load_deep_book_file(&val) {
+                                    Ok(n) => println!("info string Loaded {n} deep book entries from {val}"),
+                                    Err(e) => println!("info string BookFile load error: {e}"),
+                                }
+                            }
                         }
                         #[cfg(feature = "nnue")]
                         "evalfile" => {
@@ -264,7 +275,7 @@ pub fn uci_loop() {
             "go" => {
                 stop_flag.store(false, Ordering::Relaxed);
 
-                if own_book && let Some(bm) = book::probe(&mut board, &move_history_uci) {
+                if own_book && let Some(bm) = book::probe(&mut board, game_seed) {
                     println!("bestmove {}", bm.to_uci());
                     let _ = stdout.flush();
                     continue;

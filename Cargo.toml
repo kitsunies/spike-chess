@@ -8,6 +8,7 @@ description = "Spike — High-performance Rust chess engine with BMI2 PEXT, PGO,
 default = []
 nnue = []
 embed-nnue = ["nnue"]
+embed-book = []
 
 [profile.release]
 opt-level = 3

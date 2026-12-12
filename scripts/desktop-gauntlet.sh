@@ -15,6 +15,8 @@ set -euo pipefail
 #   SPRT=1                   Enable/disable SPRT in ab mode (1=on, 0=off)
 #   SPRT_ELO0=0              SPRT H0 elo bound (ab mode)
 #   SPRT_ELO1=15             SPRT H1 elo bound (ab mode)
+#   OWN_BOOK=false           UCI OwnBook option for Spike (false for clean EPD SPRT, true for fortress startpos tests)
+#   USE_OPENINGS=1           Set to 0 to play from standard startpos (for testing OwnBook fortress!)
 #   CANDIDATE_EVALFILE=      Optional .nnue file for Candidate in ab mode
 #   BASELINE_EVALFILE=       Optional .nnue file for Baseline in ab mode
 
@@ -24,6 +26,8 @@ HASH="${HASH:-32}"
 SPRT="${SPRT:-1}"
 SPRT_ELO0="${SPRT_ELO0:-0}"
 SPRT_ELO1="${SPRT_ELO1:-15}"
+OWN_BOOK="${OWN_BOOK:-false}"
+USE_OPENINGS="${USE_OPENINGS:-1}"
 
 usage() {
   cat >&2 <<EOF
@@ -106,6 +110,8 @@ case "$MODE" in
       printf 'SPRT_ELO1=%q\n' "$SPRT_ELO1"
       printf 'USE_CAND_EVAL=%q\n' "$USE_CAND_EVAL"
       printf 'USE_BASE_EVAL=%q\n' "$USE_BASE_EVAL"
+      printf 'OWN_BOOK=%q\n' "$OWN_BOOK"
+      printf 'USE_OPENINGS=%q\n' "$USE_OPENINGS"
       cat <<'REMOTE_EOF'
 set -euo pipefail
 LAB="$HOME/spike-lab"
@@ -115,18 +121,18 @@ if [[ ! -x "$LAB/fastchess" ]]; then
   exit 1
 fi
 
-CAND_ARGS=(-engine cmd="$LAB/candidate" name="Candidate" option.Hash="$HASH")
+CAND_ARGS=(-engine cmd="$LAB/candidate" name="Candidate" option.Hash="$HASH" option.OwnBook="$OWN_BOOK")
 if [[ "$USE_CAND_EVAL" == "1" ]]; then
   CAND_ARGS+=(option.EvalFile="$LAB/candidate.nnue")
 fi
 
-BASE_ARGS=(-engine cmd="$LAB/baseline" name="Baseline" option.Hash="$HASH")
+BASE_ARGS=(-engine cmd="$LAB/baseline" name="Baseline" option.Hash="$HASH" option.OwnBook="$OWN_BOOK")
 if [[ "$USE_BASE_EVAL" == "1" ]]; then
   BASE_ARGS+=(option.EvalFile="$LAB/baseline.nnue")
 fi
 
 OPENING_ARGS=()
-if [[ -f "$LAB/openings.epd" ]]; then
+if [[ "$USE_OPENINGS" == "1" && -f "$LAB/openings.epd" ]]; then
   OPENING_ARGS=(-openings file="$LAB/openings.epd" format=epd order=random)
 fi
 
@@ -197,6 +203,8 @@ REMOTE_EOF
       printf 'CONCURRENCY=%q\n' "$RUN_CONCURRENCY"
       printf 'HASH=%q\n' "$HASH"
       printf 'USE_EVAL=%q\n' "$USE_EVAL"
+      printf 'OWN_BOOK=%q\n' "$OWN_BOOK"
+      printf 'USE_OPENINGS=%q\n' "$USE_OPENINGS"
       cat <<'REMOTE_EOF'
 set -euo pipefail
 LAB="$HOME/spike-lab"
@@ -217,6 +225,7 @@ SPIKE_ARGS=(
   option.Hash="$HASH"
   option.Contempt=15
   option.Threads="$THREADS"
+  option.OwnBook="$OWN_BOOK"
 )
 if [[ "$USE_EVAL" == "1" ]]; then
   SPIKE_ARGS+=(option.EvalFile="$LAB/eval.nnue")
@@ -233,7 +242,7 @@ if [[ "$ELO" != "max" && "$ELO" != "full" ]]; then
 fi
 
 OPENING_ARGS=()
-if [[ -f "$LAB/openings.epd" ]]; then
+if [[ "$USE_OPENINGS" == "1" && -f "$LAB/openings.epd" ]]; then
   OPENING_ARGS=(-openings file="$LAB/openings.epd" format=epd order=random)
 fi
 

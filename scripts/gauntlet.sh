@@ -18,6 +18,7 @@ if [[ ! -x "$SPIKE" ]]; then
 fi
 
 CONCURRENCY="${CONCURRENCY:-4}"
+OWN_BOOK="${OWN_BOOK:-false}"
 OPENINGS="$ROOT/scripts/openings.epd"
 OPENING_ARGS=()
 if [[ -f "$OPENINGS" ]]; then
@@ -32,7 +33,7 @@ case "$MODE" in
     THREADS="${5:-1}"
     echo "=== Running $GAMES games: Spike (t=$THREADS) vs Stockfish (UCI_Elo=$ELO) at TC=$TC (concurrency=$CONCURRENCY) ==="
     "$FASTCHESS" \
-      -engine cmd="$SPIKE" name="Spike" option.Hash=32 option.Contempt=15 option.Threads="$THREADS" \
+      -engine cmd="$SPIKE" name="Spike" option.Hash=32 option.Contempt=15 option.Threads="$THREADS" option.OwnBook="$OWN_BOOK" \
       -engine cmd="$STOCKFISH" name="SF-$ELO" option.UCI_LimitStrength=true option.UCI_Elo="$ELO" option.Hash=32 \
       -each tc="$TC" \
       "${OPENING_ARGS[@]}" \
@@ -48,8 +49,8 @@ case "$MODE" in
     TC="${5:-1+0.02}"
     echo "=== A/B Gauntlet ($GAMES games): Candidate vs Baseline at TC=$TC ==="
     "$FASTCHESS" \
-      -engine cmd="$CANDIDATE" name="Candidate" option.Hash=32 \
-      -engine cmd="$BASELINE" name="Baseline" option.Hash=32 \
+      -engine cmd="$CANDIDATE" name="Candidate" option.Hash=32 option.OwnBook="$OWN_BOOK" \
+      -engine cmd="$BASELINE" name="Baseline" option.Hash=32 option.OwnBook="$OWN_BOOK" \
       -each tc="$TC" \
       "${OPENING_ARGS[@]}" \
       -rounds "$((GAMES / 2))" -repeat \
