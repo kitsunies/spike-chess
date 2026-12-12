@@ -92,6 +92,22 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, seed: u64,
                         continue;
                     }
 
+                    // Reject lopsided blunder openings (>450 cp) so 100% of training games
+                    // start from balanced, fighting chess positions (Stockfish/Viridithas standard).
+                    let exit_res = searcher.search(
+                        &mut board,
+                        &tt,
+                        SearchLimits {
+                            max_nodes: 2500,
+                            max_depth: 8,
+                            silent: true,
+                            ..Default::default()
+                        },
+                    );
+                    if exit_res.best_move == Move::NULL || exit_res.score.abs() > 450 {
+                        continue;
+                    }
+
                     let mut samples: Vec<(String, i32)> = Vec::with_capacity(128);
                     let mut win_streak = 0i32;
                     let mut draw_streak = 0i32;
@@ -129,10 +145,11 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, seed: u64,
                             -res.score
                         };
 
-                        // Record quiet, non-check, non-mate positions
+                        // Record quiet, non-check, non-extreme positions (<=2000 cp prevents eval inflation & int8 clamp)
                         if ply >= 2
                             && !board.in_check(board.side)
                             && !res.best_move.is_tactical()
+                            && white_score.abs() <= 2000
                             && white_score.abs() < MATE_THRESHOLD - 100
                         {
                             samples.push((board.to_fen(), white_score));
