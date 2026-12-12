@@ -82,9 +82,8 @@ pub struct Searcher {
     killers: [[Move; 2]; MAX_PLY],
     history: [[[i32; 64]; 64]; 2],
     cap_history: [[[i32; 6]; 64]; 6],
-    // Compact 1-ply & 2-ply continuation histories: [prev_piece][prev_to][cur_to] (96KB total, L2-resident!)
+    // Compact 1-ply continuation history: [prev_piece][prev_to][cur_to] (48KB, L2-resident!)
     conthist1: Box<[[[i16; 64]; 64]; 6]>,
-    conthist2: Box<[[[i16; 64]; 64]; 6]>,
     // Correction histories: pawn + white/black non-pawn (compact L2-resident!)
     pawn_corr: Box<[[i32; CORR_SIZE]; 2]>,
     non_pawn_corr: Box<[[[i32; CORR_SIZE]; 2]; 2]>,
@@ -117,7 +116,6 @@ impl Searcher {
             history: [[[0; 64]; 64]; 2],
             cap_history: [[[0; 6]; 64]; 6],
             conthist1: Box::new([[[0i16; 64]; 64]; 6]),
-            conthist2: Box::new([[[0i16; 64]; 64]; 6]),
             pawn_corr: Box::new([[0i32; CORR_SIZE]; 2]),
             non_pawn_corr: Box::new([[[0i32; CORR_SIZE]; 2]; 2]),
             countermoves: [[Move::NULL; 64]; 64],
@@ -147,11 +145,6 @@ impl Searcher {
                 b.fill(0);
             }
         }
-        for a in self.conthist2.iter_mut() {
-            for b in a.iter_mut() {
-                b.fill(0);
-            }
-        }
         self.pawn_corr[0].fill(0);
         self.pawn_corr[1].fill(0);
         for s in 0..2 {
@@ -177,13 +170,6 @@ impl Searcher {
             }
         }
         for a in self.conthist1.iter_mut() {
-            for b in a.iter_mut() {
-                for x in b.iter_mut() {
-                    *x /= 2;
-                }
-            }
-        }
-        for a in self.conthist2.iter_mut() {
             for b in a.iter_mut() {
                 for x in b.iter_mut() {
                     *x /= 2;
@@ -344,34 +330,17 @@ impl Searcher {
                     .clamp(-HISTORY_MAX, HISTORY_MAX) as i16;
             }
         }
-        if ply >= 2 {
-            let pp2 = self.move_piece_stack[ply - 2];
-            if pp2 != Piece::None {
-                let pt2 = self.move_to_stack[ply - 2];
-                let entry = &mut self.conthist2[pp2.index()][pt2][to];
-                let v = *entry as i32;
-                *entry = (v + clamped - (v * clamped.abs()) / HISTORY_MAX)
-                    .clamp(-HISTORY_MAX, HISTORY_MAX) as i16;
-            }
-        }
     }
 
     #[inline]
     fn get_conthist(&self, ply: usize, _piece: Piece, to: usize) -> i32 {
-        let mut s = 0;
         if ply >= 1 {
             let pp = self.move_piece_stack[ply - 1];
             if pp != Piece::None {
-                s += self.conthist1[pp.index()][self.move_to_stack[ply - 1]][to] as i32;
+                return self.conthist1[pp.index()][self.move_to_stack[ply - 1]][to] as i32;
             }
         }
-        if ply >= 2 {
-            let pp2 = self.move_piece_stack[ply - 2];
-            if pp2 != Piece::None {
-                s += self.conthist2[pp2.index()][self.move_to_stack[ply - 2]][to] as i32;
-            }
-        }
-        s
+        0
     }
 
     #[inline]
