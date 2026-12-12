@@ -206,6 +206,7 @@ def create_server(
     threads: Optional[int] = None,
     move_overhead_ms: Optional[int] = None,
     eval_file: Optional[str] = None,
+    book_file: Optional[str] = None,
     own_book: Optional[bool] = None,
     default_movetime_ms: int = 200,
     hard_timeout: float = 30.0,
@@ -221,6 +222,8 @@ def create_server(
         options["Move Overhead"] = move_overhead_ms
     if eval_file:
         options["EvalFile"] = eval_file
+    if book_file:
+        options["BookFile"] = book_file
     if own_book is not None:
         options["OwnBook"] = own_book
 
@@ -246,7 +249,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--threads", type=int, default=1, help="UCI Threads")
     parser.add_argument("--move-overhead", type=int, default=25, help="UCI Move Overhead ms")
     parser.add_argument("--eval-file", default=None, help="Optional NNUE EvalFile path")
-    parser.add_argument("--own-book", action="store_true", help="Enable Spike built-in opening book")
+    parser.add_argument("--book-file", default=None, help="Optional external SPKB BookFile path")
+    book_grp = parser.add_mutually_exclusive_group()
+    book_grp.add_argument("--own-book", action="store_true", help="Enable Spike built-in opening book")
+    book_grp.add_argument("--no-own-book", action="store_true", help="Disable Spike built-in opening book")
     parser.add_argument(
         "--default-movetime",
         type=int,
@@ -270,7 +276,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         threads=args.threads,
         move_overhead_ms=args.move_overhead,
         eval_file=args.eval_file,
-        own_book=True if args.own_book else None,
+        book_file=args.book_file,
+        own_book=True if args.own_book else (False if args.no_own_book else None),
         default_movetime_ms=args.default_movetime,
         hard_timeout=args.hard_timeout,
         quiet=args.quiet,
