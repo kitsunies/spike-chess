@@ -66,7 +66,9 @@ impl TranspositionTable {
         let bytes = mb.max(1) * 1024 * 1024;
         let entry_size = std::mem::size_of::<AtomicTTSlot>();
         let mut count = (bytes / entry_size).max(1024);
-        count = count.next_power_of_two() >> 1;
+        if !count.is_power_of_two() {
+            count = count.next_power_of_two() >> 1;
+        }
         if count < 1024 {
             count = 1024;
         }
