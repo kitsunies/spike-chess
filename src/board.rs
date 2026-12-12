@@ -1,0 +1,486 @@
+use crate::attacks::{bishop_attacks, king_attacks, knight_attacks, pawn_attacks, rook_attacks};
+use crate::types::{
+    CASTLE_BK, CASTLE_BQ, CASTLE_MASK, CASTLE_WK, CASTLE_WQ, Color, Move, Piece, sq_from_str,
+};
+use crate::zobrist;
+
+pub const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+#[derive(Copy, Clone, Default)]
+pub struct UndoState {
+    pub captured: Piece,
+    pub castling: u8,
+    pub ep_sq: u8,
+    pub halfmove: u16,
+    pub hash: u64,
+}
+
+#[derive(Clone)]
+pub struct Board {
+    pub pieces: [u64; 6],
+    pub colors: [u64; 2],
+    pub mailbox: [Piece; 64],
+    pub side: Color,
+    pub castling: u8,
+    pub ep_sq: u8, // 64 = none
+    pub halfmove: u16,
+    pub fullmove: u16,
+    pub hash: u64,
+    pub history: Vec<UndoState>,
+}
+
+impl Board {
+    pub fn startpos() -> Self {
+        Self::from_fen(STARTPOS_FEN).expect("valid startpos FEN")
+    }
+
+    pub fn from_fen(fen: &str) -> Result<Self, String> {
+        let mut b = Board {
+            pieces: [0; 6],
+            colors: [0; 2],
+            mailbox: [Piece::None; 64],
+            side: Color::White,
+            castling: 0,
+            ep_sq: 64,
+            halfmove: 0,
+            fullmove: 1,
+            hash: 0,
+            history: Vec::with_capacity(512),
+        };
+
+        let parts: Vec<&str> = fen.split_whitespace().collect();
+        if parts.len() < 4 {
+            return Err("FEN must have at least 4 fields".into());
+        }
+
+        let mut rank = 7i32;
+        let mut file = 0i32;
+        for ch in parts[0].chars() {
+            match ch {
+                '/' => {
+                    rank -= 1;
+                    file = 0;
+                }
+                '1'..='8' => {
+                    file += (ch as i32) - ('0' as i32);
+                }
+                _ => {
+                    if !(0..8).contains(&rank) || !(0..8).contains(&file) {
+                        return Err("FEN square out of bounds".into());
+                    }
+                    let color = if ch.is_uppercase() {
+                        Color::White
+                    } else {
+                        Color::Black
+                    };
+                    let piece = match ch.to_ascii_lowercase() {
+                        'p' => Piece::Pawn,
+                        'n' => Piece::Knight,
+                        'b' => Piece::Bishop,
+                        'r' => Piece::Rook,
+                        'q' => Piece::Queen,
+                        'k' => Piece::King,
+                        _ => return Err(format!("Unknown piece char: {ch}")),
+                    };
+                    let sq = (rank as usize) * 8 + (file as usize);
+                    b.put_piece(color, piece, sq);
+                    file += 1;
+                }
+            }
+        }
+
+        b.side = match parts[1] {
+            "w" => Color::White,
+            "b" => Color::Black,
+            _ => return Err("Invalid side to move".into()),
+        };
+
+        for ch in parts[2].chars() {
+            match ch {
+                'K' => b.castling |= CASTLE_WK,
+                'Q' => b.castling |= CASTLE_WQ,
+                'k' => b.castling |= CASTLE_BK,
+                'q' => b.castling |= CASTLE_BQ,
+                '-' => {}
+                _ => return Err(format!("Invalid castling char: {ch}")),
+            }
+        }
+
+        b.ep_sq = if parts[3] == "-" {
+            64
+        } else {
+            sq_from_str(parts[3]).ok_or_else(|| format!("Invalid ep square: {}", parts[3]))? as u8
+        };
+
+        if parts.len() > 4 {
+            b.halfmove = parts[4].parse().unwrap_or(0);
+        }
+        if parts.len() > 5 {
+            b.fullmove = parts[5].parse().unwrap_or(1);
+        }
+
+        b.hash = b.compute_hash();
+        Ok(b)
+    }
+
+    #[inline(always)]
+    pub fn occ(&self) -> u64 {
+        self.colors[0] | self.colors[1]
+    }
+
+    #[inline(always)]
+    pub fn piece_bb(&self, color: Color, piece: Piece) -> u64 {
+        self.pieces[piece.index()] & self.colors[color.index()]
+    }
+
+    #[inline(always)]
+    pub fn king_sq(&self, color: Color) -> usize {
+        self.piece_bb(color, Piece::King).trailing_zeros() as usize
+    }
+
+    #[inline(always)]
+    pub fn put_piece(&mut self, color: Color, piece: Piece, sq: usize) {
+        let bit = 1u64 << sq;
+        self.pieces[piece.index()] |= bit;
+        self.colors[color.index()] |= bit;
+        self.mailbox[sq] = piece;
+    }
+
+    #[inline(always)]
+    pub fn remove_piece(&mut self, color: Color, piece: Piece, sq: usize) {
+        let bit = 1u64 << sq;
+        self.pieces[piece.index()] &= !bit;
+        self.colors[color.index()] &= !bit;
+        self.mailbox[sq] = Piece::None;
+    }
+
+    #[inline(always)]
+    pub fn move_piece(&mut self, color: Color, piece: Piece, from: usize, to: usize) {
+        let mask = (1u64 << from) | (1u64 << to);
+        self.pieces[piece.index()] ^= mask;
+        self.colors[color.index()] ^= mask;
+        self.mailbox[from] = Piece::None;
+        self.mailbox[to] = piece;
+    }
+
+    pub fn compute_hash(&self) -> u64 {
+        let z = zobrist::keys();
+        let mut h = 0u64;
+        for c in 0..2 {
+            for p in 0..6 {
+                let mut bb = self.pieces[p] & self.colors[c];
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    bb &= bb - 1;
+                    h ^= z.piece[c][p][sq];
+                }
+            }
+        }
+        if self.side == Color::Black {
+            h ^= z.side;
+        }
+        h ^= z.castle[self.castling as usize];
+        if self.ep_sq < 64 {
+            h ^= z.ep_file[(self.ep_sq & 7) as usize];
+        }
+        h
+    }
+
+    /// True if `sq` is attacked by any piece of `by_color`.
+    #[inline(always)]
+    pub fn is_sq_attacked(&self, sq: usize, by_color: Color) -> bool {
+        let c = by_color.index();
+        let opp = by_color.flip().index();
+        let their = self.colors[c];
+        if (pawn_attacks(opp, sq) & self.pieces[Piece::Pawn.index()] & their) != 0 {
+            return true;
+        }
+        if (knight_attacks(sq) & self.pieces[Piece::Knight.index()] & their) != 0 {
+            return true;
+        }
+        if (king_attacks(sq) & self.pieces[Piece::King.index()] & their) != 0 {
+            return true;
+        }
+        let occ = self.occ();
+        let diag = (self.pieces[Piece::Bishop.index()] | self.pieces[Piece::Queen.index()]) & their;
+        if diag != 0 && (bishop_attacks(sq, occ) & diag) != 0 {
+            return true;
+        }
+        let ortho = (self.pieces[Piece::Rook.index()] | self.pieces[Piece::Queen.index()]) & their;
+        if ortho != 0 && (rook_attacks(sq, occ) & ortho) != 0 {
+            return true;
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn in_check(&self, color: Color) -> bool {
+        self.is_sq_attacked(self.king_sq(color), color.flip())
+    }
+
+    #[inline(always)]
+    pub fn has_non_pawn_material(&self, color: Color) -> bool {
+        let mine = self.colors[color.index()];
+        let np = self.pieces[Piece::Knight.index()]
+            | self.pieces[Piece::Bishop.index()]
+            | self.pieces[Piece::Rook.index()]
+            | self.pieces[Piece::Queen.index()];
+        (mine & np) != 0
+    }
+
+    /// Returns true if move is legal (does not leave own king in check).
+    /// If illegal, the board is immediately unmade and `false` is returned.
+    #[inline]
+    pub fn make_move(&mut self, m: Move) -> bool {
+        let z = zobrist::keys();
+        let us = self.side;
+        let them = us.flip();
+        let us_i = us.index();
+        let them_i = them.index();
+
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let flags = m.flags();
+        let moved = self.mailbox[from];
+        let captured = if flags == Move::FLAG_EP_CAPTURE {
+            Piece::Pawn
+        } else {
+            self.mailbox[to]
+        };
+
+        self.history.push(UndoState {
+            captured,
+            castling: self.castling,
+            ep_sq: self.ep_sq,
+            halfmove: self.halfmove,
+            hash: self.hash,
+        });
+
+        let mut h = self.hash;
+        if self.ep_sq < 64 {
+            h ^= z.ep_file[(self.ep_sq & 7) as usize];
+            self.ep_sq = 64;
+        }
+        h ^= z.castle[self.castling as usize];
+
+        // Update halfmove clock
+        if moved == Piece::Pawn || m.is_capture() {
+            self.halfmove = 0;
+        } else {
+            self.halfmove += 1;
+        }
+
+        // Remove captured piece
+        if flags == Move::FLAG_EP_CAPTURE {
+            let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
+            self.remove_piece(them, Piece::Pawn, cap_sq);
+            h ^= z.piece[them_i][Piece::Pawn.index()][cap_sq];
+        } else if captured != Piece::None {
+            self.remove_piece(them, captured, to);
+            h ^= z.piece[them_i][captured.index()][to];
+        }
+
+        // Move / promote own piece
+        if m.is_promotion() {
+            let promo = m.promo_piece();
+            self.remove_piece(us, Piece::Pawn, from);
+            self.put_piece(us, promo, to);
+            h ^= z.piece[us_i][Piece::Pawn.index()][from];
+            h ^= z.piece[us_i][promo.index()][to];
+        } else {
+            self.move_piece(us, moved, from, to);
+            h ^= z.piece[us_i][moved.index()][from];
+            h ^= z.piece[us_i][moved.index()][to];
+
+            match flags {
+                Move::FLAG_DOUBLE_PAWN => {
+                    let ep = if us == Color::White { from + 8 } else { from - 8 };
+                    self.ep_sq = ep as u8;
+                    h ^= z.ep_file[ep & 7];
+                }
+                Move::FLAG_KING_CASTLE => {
+                    let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
+                    self.move_piece(us, Piece::Rook, rf, rt);
+                    h ^= z.piece[us_i][Piece::Rook.index()][rf];
+                    h ^= z.piece[us_i][Piece::Rook.index()][rt];
+                }
+                Move::FLAG_QUEEN_CASTLE => {
+                    let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
+                    self.move_piece(us, Piece::Rook, rf, rt);
+                    h ^= z.piece[us_i][Piece::Rook.index()][rf];
+                    h ^= z.piece[us_i][Piece::Rook.index()][rt];
+                }
+                _ => {}
+            }
+        }
+
+        self.castling &= CASTLE_MASK[from] & CASTLE_MASK[to];
+        h ^= z.castle[self.castling as usize];
+        h ^= z.side;
+        self.hash = h;
+
+        if us == Color::Black {
+            self.fullmove += 1;
+        }
+        self.side = them;
+
+        if self.in_check(us) {
+            self.unmake_move(m);
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn unmake_move(&mut self, m: Move) {
+        let undo = self.history.pop().expect("undo history underflow");
+        self.side = self.side.flip();
+        let us = self.side;
+        let them = us.flip();
+        if us == Color::Black {
+            self.fullmove -= 1;
+        }
+
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let flags = m.flags();
+
+        if m.is_promotion() {
+            let promo = m.promo_piece();
+            self.remove_piece(us, promo, to);
+            self.put_piece(us, Piece::Pawn, from);
+        } else {
+            let moved = self.mailbox[to];
+            self.move_piece(us, moved, to, from);
+            match flags {
+                Move::FLAG_KING_CASTLE => {
+                    let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
+                    self.move_piece(us, Piece::Rook, rt, rf);
+                }
+                Move::FLAG_QUEEN_CASTLE => {
+                    let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
+                    self.move_piece(us, Piece::Rook, rt, rf);
+                }
+                _ => {}
+            }
+        }
+
+        if flags == Move::FLAG_EP_CAPTURE {
+            let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
+            self.put_piece(them, Piece::Pawn, cap_sq);
+        } else if undo.captured != Piece::None {
+            self.put_piece(them, undo.captured, to);
+        }
+
+        self.castling = undo.castling;
+        self.ep_sq = undo.ep_sq;
+        self.halfmove = undo.halfmove;
+        self.hash = undo.hash;
+    }
+
+    #[inline]
+    pub fn make_null_move(&mut self) {
+        let z = zobrist::keys();
+        self.history.push(UndoState {
+            captured: Piece::None,
+            castling: self.castling,
+            ep_sq: self.ep_sq,
+            halfmove: self.halfmove,
+            hash: self.hash,
+        });
+        if self.ep_sq < 64 {
+            self.hash ^= z.ep_file[(self.ep_sq & 7) as usize];
+            self.ep_sq = 64;
+        }
+        self.hash ^= z.side;
+        self.side = self.side.flip();
+        self.halfmove += 1;
+    }
+
+    #[inline]
+    pub fn unmake_null_move(&mut self) {
+        let undo = self.history.pop().expect("null undo underflow");
+        self.side = self.side.flip();
+        self.castling = undo.castling;
+        self.ep_sq = undo.ep_sq;
+        self.halfmove = undo.halfmove;
+        self.hash = undo.hash;
+    }
+
+    /// Checks whether the current position is a draw by repetition or 50-move rule.
+    /// In search, a single repetition inside the search tree or 2 prior occurrences in game history counts as a draw.
+    #[inline]
+    pub fn is_draw(&self, search_ply: usize) -> bool {
+        if self.halfmove >= 100 {
+            return true;
+        }
+        let len = self.history.len();
+        let max_back = (self.halfmove as usize).min(len);
+        if max_back < 4 {
+            return false;
+        }
+        let mut reps = 0;
+        let mut idx = len;
+        let mut step = 0;
+        while step + 2 <= max_back {
+            idx -= 2;
+            step += 2;
+            if self.history[idx].hash == self.hash {
+                // Any repeat inside the search tree is immediately a draw;
+                // before the root, require 2 prior occurrences (3-fold total).
+                if step <= search_ply {
+                    return true;
+                }
+                reps += 1;
+                if reps >= 2 {
+                    return true;
+                }
+            }
+        }
+        // Insufficient material draw (K vs K, K+N vs K, K+B vs K)
+        let total = self.occ().count_ones();
+        if total == 2 {
+            return true;
+        }
+        if total == 3
+            && (self.pieces[Piece::Knight.index()] | self.pieces[Piece::Bishop.index()]) != 0
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn display(&self) -> String {
+        let mut s = String::new();
+        for r in (0..8).rev() {
+            s.push_str(&format!("{} | ", r + 1));
+            for f in 0..8 {
+                let sq = r * 8 + f;
+                let bit = 1u64 << sq;
+                let ch = match self.mailbox[sq] {
+                    Piece::Pawn => 'p',
+                    Piece::Knight => 'n',
+                    Piece::Bishop => 'b',
+                    Piece::Rook => 'r',
+                    Piece::Queen => 'q',
+                    Piece::King => 'k',
+                    Piece::None => '.',
+                };
+                let ch = if (self.colors[0] & bit) != 0 {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                s.push(ch);
+                s.push(' ');
+            }
+            s.push('\n');
+        }
+        s.push_str("  +----------------\n    a b c d e f g h\n");
+        s.push_str(&format!(
+            "Side: {:?} | Hash: {:016x} | Halfmove: {}\n",
+            self.side, self.hash, self.halfmove
+        ));
+        s
+    }
+}

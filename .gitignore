@@ -1,0 +1,11 @@
+/target
+/.tools
+/pgo-data
+*.profraw
+*.profdata
+*.pgn
+*.log
+*.nnue
+/train/data
+/train/.venv
+__pycache__/
