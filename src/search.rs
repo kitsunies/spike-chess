@@ -952,6 +952,7 @@ impl Searcher {
         }
 
         let orig_alpha = alpha;
+        let tt_capture = !tt_move.is_null() && tt_move.is_tactical();
         let mut best_score = -INF;
         let mut best_move = Move::NULL;
         let mut legal_count = 0usize;
@@ -1085,6 +1086,9 @@ impl Searcher {
                     }
                     if improving {
                         r -= 1;
+                    }
+                    if tt_capture {
+                        r += 1;
                     }
                     if scores[i] >= 800_000 {
                         r -= 1;
