@@ -3,40 +3,52 @@
 Standalone verifier for Spike's Multi-Bucket quantized i16 NNUE binaries.
 
 Uses ONLY Python standard library (no PyTorch or NumPy required).
-Matches `src/nnue.rs` byte-for-byte and seamlessly supports BOTH formats:
+Matches `src/nnue.rs` byte-for-byte and seamlessly supports ALL THREE formats:
   1. Legacy v1 (headerless, 803,856 bytes):
-       - king_buckets = 1, no horizontal mirroring
+       - king_buckets = 1, no horizontal mirroring, SCReLU activation
        - (768 -> 512)x2 -> 8 output buckets
-  2. SPK2 v2 (16-byte header + payload):
+  2. SPK2 v2 (16-byte header + payload, SCReLU activation):
        - Header: b"SPK2" + king_buckets:u16 + hidden:u16 + out_buckets:u16
                  + qa:u16 + qb:u16 + scale:u16 (or 6 zero bytes in Gen-2 SPK2)
-       - king_buckets in {1, 4, 8} (with horizontal mirroring when king_buckets > 1)
+       - king_buckets in {1, 4, 8, 12} (with horizontal mirroring when king_buckets > 1)
        - (768 * king_buckets -> hidden)x2 -> 8 output buckets (hidden in {512, 768, 1024} or arbitrary)
        - For kb=4, hidden=512: 16 + 1,581,576 * 2 = 3,163,168 bytes
        - For kb=8, hidden=512: 16 + 3,154,440 * 2 = 6,308,896 bytes
        - For kb=8, hidden=768: 16 + 4,731,656 * 2 = 9,463,328 bytes
+  3. SPK3 v3 (16-byte header + payload, Pairwise CReLU activation):
+       - Header: b"SPK3" + king_buckets:u16 + hidden:u16 + out_buckets:u16
+                 + qa:u16 + qb:u16 + scale:u16
+       - king_buckets in {1, 4, 8, 12} (with horizontal mirroring when king_buckets > 1)
+       - Pairwise activation splits each perspective's H-dim accumulator into
+         a = acc[0..H/2], b = acc[H/2..H], producing H/2 outputs per perspective:
+         clamp(a, 0, QA) * clamp(b, 0, QA)
+       - out_weights[b][0..2][H/2] (half the size of SPK2), interleaved with out_bias[b]
+       - For kb=12, hidden=1024: 16 + 9,446,408 * 2 = 18,892,832 bytes
 
 Common parameters:
   - BASE_INPUT_SIZE = 768
-  - HIDDEN_SIZE     = 512 (default; SPK2 supports arbitrary hidden, e.g. 512 / 768 / 1024)
+  - HIDDEN_SIZE     = 512 (default; SPK2/SPK3 support 512 / 768 / 1024 or arbitrary even hidden)
   - OUTPUT_BUCKETS  = 8   (output_bucket(pc) = min(max(pc - 2, 0) // 4, 7))
   - QA = 255, QB = 64, SCALE = 400
   - Little-endian i16 payload layout:
       1. ft_weights[king_buckets * 768][hidden]
       2. ft_bias[hidden]
       3. For each bucket b in 0..8:
-           out_weights[b][0][hidden]   (STM / us)
-           out_weights[b][1][hidden]   (NSTM / them)
-           out_bias[b]                 (1 i16)
+           out_weights[b][0][out_per_persp]   (STM / us; H for SPK2/Legacy, H/2 for SPK3)
+           out_weights[b][1][out_per_persp]   (NSTM / them)
+           out_bias[b]                        (1 i16)
 
 Usage:
     # Generate a synthetic SPK2 (king_buckets=4) test NNUE, verify it, and clean up:
     python3 train/verify_nnue.py
 
+    # Generate and verify a synthetic SPK3 (king_buckets=12, hidden=1024) test NNUE:
+    python3 train/verify_nnue.py --format spk3 --king-buckets 12 --hidden 1024
+
     # Generate and verify a synthetic legacy v1 (king_buckets=1) test NNUE:
     python3 train/verify_nnue.py --king-buckets 1
 
-    # Validate an existing NNUE (auto-detects legacy v1 vs SPK2 v2):
+    # Validate an existing NNUE (auto-detects legacy v1 vs SPK2 v2 vs SPK3 v3):
     python3 train/verify_nnue.py --file nets/spike.nnue
 
     # Also cross-check bit-exact parity against compiled Spike binary:
@@ -64,9 +76,11 @@ QB = 64
 SCALE = 400
 
 SPK2_MAGIC = b"SPK2"
+SPK3_MAGIC = b"SPK3"
 SPK2_HEADER_BYTES = 16
+SPK3_HEADER_BYTES = 16
 SPK2_HEADER_STRUCT = struct.Struct("<4sHHHHHH")
-SUPPORTED_KING_BUCKETS = (1, 4, 8)
+SUPPORTED_KING_BUCKETS = (1, 4, 8, 12)
 
 NUM_FT_BIAS = HIDDEN_SIZE                                  # 512 (default/legacy)
 NUM_BUCKET_WEIGHTS = 2 * HIDDEN_SIZE                       # 1,024 (default/legacy)
@@ -80,19 +94,27 @@ LEGACY_PAYLOAD_BYTES = LEGACY_TOTAL_I16 * 2                # 803,856
 PAYLOAD_BYTES = LEGACY_PAYLOAD_BYTES                       # Backward-compatible alias
 
 
-def expected_i16_count(king_buckets: int, hidden_size: int = HIDDEN_SIZE) -> int:
+def expected_i16_count(
+    king_buckets: int,
+    hidden_size: int = HIDDEN_SIZE,
+    is_spk3: bool = False,
+) -> int:
+    out_per_persp = (hidden_size // 2) if is_spk3 else hidden_size
     return (
         king_buckets * BASE_INPUT_SIZE * hidden_size
         + hidden_size
-        + OUTPUT_BUCKETS * (2 * hidden_size + 1)
+        + OUTPUT_BUCKETS * (2 * out_per_persp + 1)
     )
 
 
 def expected_file_bytes(
-    king_buckets: int, is_spk2: bool, hidden_size: int = HIDDEN_SIZE
+    king_buckets: int,
+    is_spk2: bool,
+    hidden_size: int = HIDDEN_SIZE,
+    is_spk3: bool = False,
 ) -> int:
-    header = SPK2_HEADER_BYTES if is_spk2 else 0
-    return header + expected_i16_count(king_buckets, hidden_size) * 2
+    header = SPK2_HEADER_BYTES if (is_spk2 or is_spk3) else 0
+    return header + expected_i16_count(king_buckets, hidden_size, is_spk3=is_spk3) * 2
 
 
 PIECE_MAP = {
@@ -100,21 +122,22 @@ PIECE_MAP = {
     "p": (1, 0), "n": (1, 1), "b": (1, 2), "r": (1, 3), "q": (1, 4), "k": (1, 5),
 }
 
-# Covers all 8 material buckets (0..7), all 4/8 king buckets (0..3 / 0..7), both mirror sides (0, 7),
-# plus material & STM ordering checks.
+# Covers all 8 material buckets (0..7), all 4/8/12 king buckets (0..3 / 0..7 / 0..11),
+# both mirror sides (0, 7), plus material & STM ordering checks.
 TEST_FENS: List[Tuple[str, str]] = [
-    ("bucket0_kp_w", "8/8/4k3/8/8/4P3/4K3/8 w - - 0 1"),                                         #  3 pcs -> b0 (kb4: 1/2, kb8: 3/5)
-    ("bucket0_kb2_w", "8/5p2/3k2p1/8/2K5/8/5P2/8 w - - 0 1"),                                    #  5 pcs -> b0 (kb4: 2/2, kb8: 5/5)
-    ("kb8_flank_mid", "8/5p2/6k1/8/6K1/1P6/5P2/8 w - - 0 1"),                                    #  5 pcs -> b0 (kb4: 2/2, kb8: 4/4)
-    ("kb8_deep_k", "8/3K4/5p2/8/8/5P2/2k5/8 b - - 0 1"),                                         #  4 pcs -> b0 (kb4: 3/3, kb8: 7/7)
-    ("bucket1_rk_w", "8/5pk1/6p1/8/3R4/5P2/5PK1/r7 w - - 0 1"),                                  #  8 pcs -> b1 (kb4: 0/0, kb8: 2/2)
-    ("bucket2_end_b", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 b - - 0 1"),                              # 10 pcs -> b2 (kb4: 3/3, kb8: 6/6)
-    ("bucket3_mid_w", "2r3k1/5ppp/p3p3/8/3P4/4PN2/P4PPP/2R3K1 w - - 0 1"),                       # 16 pcs -> b3 (kb4: 0/0, kb8: 0/0)
+    ("bucket0_kp_w", "8/8/4k3/8/8/4P3/4K3/8 w - - 0 1"),                                         #  3 pcs -> b0 (kb4: 1/2, kb8: 3/5, kb12: 5/7)
+    ("bucket0_kb2_w", "8/5p2/3k2p1/8/2K5/8/5P2/8 w - - 0 1"),                                    #  5 pcs -> b0 (kb4: 2/2, kb8: 5/5, kb12: 9/7)
+    ("kb8_flank_mid", "8/5p2/6k1/8/6K1/1P6/5P2/8 w - - 0 1"),                                    #  5 pcs -> b0 (kb4: 2/2, kb8: 4/4, kb12: 8/6)
+    ("kb8_deep_k", "8/3K4/5p2/8/8/5P2/2k5/8 b - - 0 1"),                                         #  4 pcs -> b0 (kb4: 3/3, kb8: 7/7, kb12: 11/11)
+    ("kb12_corner_w", "7k/5pp1/8/4P3/8/8/PP6/K7 w - - 0 1"),                                     #  7 pcs -> b1 (kb4: 0/0, kb8: 0/0, kb12: 0/0)
+    ("bucket1_rk_w", "8/5pk1/6p1/8/3R4/5P2/5PK1/r7 w - - 0 1"),                                  #  8 pcs -> b1 (kb4: 0/0, kb8: 2/2, kb12: 4/4)
+    ("bucket2_end_b", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 b - - 0 1"),                              # 10 pcs -> b2 (kb4: 3/3, kb8: 6/6, kb12: 10/10)
+    ("bucket3_mid_w", "2r3k1/5ppp/p3p3/8/3P4/4PN2/P4PPP/2R3K1 w - - 0 1"),                       # 16 pcs -> b3 (kb4: 0/0, kb8: 0/0, kb12: 1/1)
     ("bucket4_mid_b", "3r2k1/pp3ppp/2n1pn2/8/3P4/2NB1N2/PP3PPP/3R2K1 b - - 0 1"),                # 21 pcs -> b4
-    ("bucket6_qcas_w", "2kr3r/ppp2ppp/2n1bn2/3qp3/3P4/2N1BN2/PPP1QPPP/1K1R3R w - - 0 1"),        # 26 pcs -> b6 (kb4: 0/1, kb8: 0/1)
+    ("bucket6_qcas_w", "2kr3r/ppp2ppp/2n1bn2/3qp3/3P4/2N1BN2/PPP1QPPP/1K1R3R w - - 0 1"),        # 26 pcs -> b6 (kb4: 0/1, kb8: 0/1, kb12: 1/2)
     ("bucket5_mid_w", "r2q1rk1/pp2bppp/2n1pn2/8/3P4/2NB1N2/P3QPPP/R4RK1 w - - 0 1"),             # 25 pcs -> b5
     ("bucket6_opn_b", "r1bq1rk1/pp2bppp/4pn2/3p4/3P4/2NBP3/PP3PPP/R1BQ1RK1 b - - 0 1"),          # 28 pcs -> b6
-    ("startpos_w", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"),                  # 32 pcs -> b7
+    ("startpos_w", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"),                  # 32 pcs -> b7 (kb12: 3/3)
     ("startpos_b", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"),                  # 32 pcs -> b7
     ("white_up_q_w", "rnb1kbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"),              # 31 pcs -> b7
     ("white_up_q_b", "rnb1kbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 2"),              # 31 pcs -> b7
@@ -141,7 +164,7 @@ def rust_div_i32(a: int, b: int) -> int:
 
 
 def king_bucket_and_mirror(perspective: int, king_sq: int, king_buckets: int) -> Tuple[int, int]:
-    """Exact match to src/nnue.rs::king_bucket_and_mirror (supports kb in {1, 4, 8})."""
+    """Exact match to src/nnue.rs::king_bucket_and_mirror (supports kb in {1, 4, 8, 12})."""
     if king_buckets <= 1:
         return (0, 0)
     rel_sq = king_sq if perspective == 0 else (king_sq ^ 56)
@@ -149,7 +172,20 @@ def king_bucket_and_mirror(perspective: int, king_sq: int, king_buckets: int) ->
     rank = rel_sq >> 3
     mirror = 7 if file >= 4 else 0
     mfile = file ^ mirror
-    if king_buckets >= 8:
+    if king_buckets >= 12:
+        if rank == 0:
+            bucket = mfile
+        elif rank == 1:
+            bucket = 4 if mfile <= 1 else 5
+        elif rank == 2:
+            bucket = 6 if mfile <= 1 else 7
+        elif rank == 3:
+            bucket = 8 if mfile <= 1 else 9
+        elif rank <= 5:
+            bucket = 10
+        else:
+            bucket = 11
+    elif king_buckets >= 8:
         if rank == 0:
             bucket = 0 if mfile <= 1 else 1
         elif rank == 1:
@@ -236,29 +272,33 @@ def mirror_fen_files(fen: str) -> str:
     return " ".join(["/".join(mirrored_ranks), parts[1], "-", "-", *rest[2:]])
 
 
-def inspect_header(data: bytes) -> Tuple[bool, int, int, int, int, Tuple[int, int, int]]:
+def inspect_header(data: bytes) -> Tuple[str, int, int, int, int, Tuple[int, int, int]]:
     """
     Detect NNUE format from raw bytes, matching src/nnue.rs::parse_bytes.
 
     Returns:
-        (is_spk2, king_buckets, hidden_size, out_buckets, payload_offset, (qa, qb, scale))
+        (fmt, king_buckets, hidden_size, out_buckets, payload_offset, (qa, qb, scale))
+        where fmt is one of "legacy", "spk2", or "spk3".
     """
-    if len(data) >= SPK2_HEADER_BYTES and data[:4] == SPK2_MAGIC:
-        _, kb, hid, ob, qa, qb, scale = SPK2_HEADER_STRUCT.unpack_from(data, 0)
+    if len(data) >= SPK2_HEADER_BYTES and data[:4] in (SPK2_MAGIC, SPK3_MAGIC):
+        magic, kb, hid, ob, qa, qb, scale = SPK2_HEADER_STRUCT.unpack_from(data, 0)
+        fmt = "spk3" if magic == SPK3_MAGIC else "spk2"
         if hid == 0 or ob != OUTPUT_BUCKETS or kb not in SUPPORTED_KING_BUCKETS:
             raise ValueError(
-                f"Unsupported SPK2 dims: kb={kb}, hidden={hid}, out_buckets={ob}"
+                f"Unsupported {fmt.upper()} dims: kb={kb}, hidden={hid}, out_buckets={ob}"
             )
-        return True, kb, hid, ob, SPK2_HEADER_BYTES, (qa, qb, scale)
+        if fmt == "spk3" and (hid % 2 != 0):
+            raise ValueError(f"Unsupported SPK3 hidden_size={hid} (must be even)")
+        return fmt, kb, hid, ob, SPK2_HEADER_BYTES, (qa, qb, scale)
     if len(data) >= LEGACY_PAYLOAD_BYTES:
-        return False, 1, HIDDEN_SIZE, OUTPUT_BUCKETS, 0, (0, 0, 0)
+        return "legacy", 1, HIDDEN_SIZE, OUTPUT_BUCKETS, 0, (0, 0, 0)
     raise ValueError(
         f"NNUE file too small: got {len(data)} bytes, expected >= {LEGACY_PAYLOAD_BYTES}"
     )
 
 
 class NnueModel:
-    """Pure-Python representation of src/nnue.rs::NnueNetwork (v1 legacy and SPK2 v2)."""
+    """Pure-Python representation of src/nnue.rs::NnueNetwork (v1 legacy, SPK2 v2, and SPK3 v3)."""
 
     def __init__(
         self,
@@ -270,6 +310,7 @@ class NnueModel:
         is_spk2: bool = False,
         hidden_size: int = HIDDEN_SIZE,
         header_meta: Tuple[int, int, int] = (QA, QB, SCALE),
+        is_spk3: bool = False,
     ):
         if king_buckets not in SUPPORTED_KING_BUCKETS:
             raise ValueError(
@@ -277,10 +318,16 @@ class NnueModel:
             )
         if hidden_size <= 0:
             raise ValueError(f"Unsupported hidden_size={hidden_size} (must be > 0)")
-        if (king_buckets > 1 or hidden_size != HIDDEN_SIZE) and not is_spk2:
+        if is_spk3 and (hidden_size % 2 != 0):
+            raise ValueError(f"SPK3 requires even hidden_size, got {hidden_size}")
+        if is_spk2 and is_spk3:
+            raise ValueError("Cannot set both is_spk2=True and is_spk3=True")
+        if (king_buckets > 1 or hidden_size != HIDDEN_SIZE) and not (is_spk2 or is_spk3):
             raise ValueError("Legacy headerless format only supports king_buckets=1 and hidden=512")
+
+        out_per_persp = (hidden_size // 2) if is_spk3 else hidden_size
         num_ft_weights = king_buckets * BASE_INPUT_SIZE * hidden_size
-        num_bucket_weights = 2 * hidden_size
+        num_bucket_weights = 2 * out_per_persp
         assert len(ft_weights) == num_ft_weights
         assert len(ft_bias) == hidden_size
         assert len(out_weights) == OUTPUT_BUCKETS
@@ -288,7 +335,10 @@ class NnueModel:
         assert len(out_bias) == OUTPUT_BUCKETS
         self.king_buckets = king_buckets
         self.hidden_size = hidden_size
+        self.out_per_persp = out_per_persp
         self.is_spk2 = is_spk2
+        self.is_spk3 = is_spk3
+        self.fmt = "spk3" if is_spk3 else ("spk2" if is_spk2 else "legacy")
         self.header_meta = header_meta
         self.ft_weights = ft_weights
         self.ft_bias = ft_bias
@@ -297,22 +347,27 @@ class NnueModel:
 
     @property
     def format_name(self) -> str:
-        return (
-            f"SPK2 v2 (kb={self.king_buckets}, hidden={self.hidden_size})"
-            if self.is_spk2
-            else "Legacy v1 (headerless, kb=1, hidden=512)"
-        )
+        if self.is_spk3:
+            return f"SPK3 v3 Pairwise (kb={self.king_buckets}, hidden={self.hidden_size})"
+        if self.is_spk2:
+            return f"SPK2 v2 SCReLU (kb={self.king_buckets}, hidden={self.hidden_size})"
+        return "Legacy v1 (headerless, kb=1, hidden=512)"
 
     @property
     def expected_bytes(self) -> int:
-        return expected_file_bytes(self.king_buckets, self.is_spk2, self.hidden_size)
+        return expected_file_bytes(
+            self.king_buckets, self.is_spk2, self.hidden_size, is_spk3=self.is_spk3
+        )
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "NnueModel":
-        is_spk2, kb, hid, _, payload_off, meta = inspect_header(data)
+        fmt, kb, hid, _, payload_off, meta = inspect_header(data)
+        is_spk2 = fmt == "spk2"
+        is_spk3 = fmt == "spk3"
+        out_per_persp = (hid // 2) if is_spk3 else hid
         num_ft_weights = kb * BASE_INPUT_SIZE * hid
-        num_bucket_weights = 2 * hid
-        total_i16 = expected_i16_count(kb, hid)
+        num_bucket_weights = 2 * out_per_persp
+        total_i16 = expected_i16_count(kb, hid, is_spk3=is_spk3)
         expected_len = payload_off + total_i16 * 2
         if len(data) < expected_len:
             raise ValueError(
@@ -348,17 +403,21 @@ class NnueModel:
             is_spk2=is_spk2,
             hidden_size=hid,
             header_meta=meta,
+            is_spk3=is_spk3,
         )
 
     def to_bytes(self) -> bytes:
         qa_h, qb_h, scale_h = self.header_meta
-        header = (
-            SPK2_HEADER_STRUCT.pack(
+        if self.is_spk3:
+            header = SPK2_HEADER_STRUCT.pack(
+                SPK3_MAGIC, self.king_buckets, self.hidden_size, OUTPUT_BUCKETS, qa_h, qb_h, scale_h
+            )
+        elif self.is_spk2:
+            header = SPK2_HEADER_STRUCT.pack(
                 SPK2_MAGIC, self.king_buckets, self.hidden_size, OUTPUT_BUCKETS, qa_h, qb_h, scale_h
             )
-            if self.is_spk2
-            else b""
-        )
+        else:
+            header = b""
         buf = array.array("h")
         buf.extend(self.ft_weights)
         buf.extend(self.ft_bias)
@@ -373,7 +432,8 @@ class NnueModel:
 
     def evaluate_fen(self, fen: str) -> Tuple[int, int, bool, bool]:
         """
-        Evaluate a FEN using exact src/nnue.rs integer SCReLU arithmetic.
+        Evaluate a FEN using exact src/nnue.rs integer SCReLU (Legacy/SPK2) or
+        Pairwise CReLU (SPK3) arithmetic.
 
         Returns:
             (eval_cp_stm, bucket, scalar_avx2_match, acc_wrapped)
@@ -415,6 +475,34 @@ class NnueModel:
 
         out_w = self.out_weights[bucket]
         out_b = self.out_bias[bucket]
+
+        if self.is_spk3:
+            half = hid // 2
+            us_sum_scalar = 0
+            them_sum_scalar = 0
+            us_sum_avx2 = 0
+            them_sum_avx2 = 0
+            for j in range(half):
+                ca_u = max(0, min(QA, us_acc[j]))
+                cb_u = max(0, min(QA, us_acc[half + j]))
+                wu = out_w[j]
+                us_sum_scalar += cb_u * (ca_u * wu)
+                # Mirror AVX2: _mm256_madd_epi16(cb, _mm256_mullo_epi16(ca, w))
+                us_sum_avx2 += cb_u * wrapping_mul_i16(ca_u, wu)
+
+                ca_t = max(0, min(QA, them_acc[j]))
+                cb_t = max(0, min(QA, them_acc[half + j]))
+                wt = out_w[half + j]
+                them_sum_scalar += cb_t * (ca_t * wt)
+                them_sum_avx2 += cb_t * wrapping_mul_i16(ca_t, wt)
+
+            eval_cp = rust_div_i32(
+                (rust_div_i32(us_sum_scalar, QA) + rust_div_i32(them_sum_scalar, QA) + out_b) * SCALE,
+                QA * QB,
+            )
+            avx2_match = (us_sum_scalar == us_sum_avx2) and (them_sum_scalar == them_sum_avx2)
+            return eval_cp, bucket, avx2_match, acc_wrapped
+
         sum_scalar = 0
         sum_avx2 = 0
         for j in range(hid):
@@ -436,17 +524,18 @@ def generate_synthetic_nnue(
     king_buckets: int = 4,
     is_spk2: Optional[bool] = None,
     hidden_size: int = HIDDEN_SIZE,
+    is_spk3: bool = False,
 ) -> NnueModel:
     """
     Create a deterministic, realistic synthetic Multi-Bucket NNUE for verification.
 
     By default generates SPK2 v2 with king_buckets=4, hidden_size=512. Passing
     king_buckets=1 and hidden_size=512 generates a legacy v1 headerless binary
-    (unless is_spk2=True is explicitly requested).
+    (unless is_spk2=True or is_spk3=True is explicitly requested).
 
     Features:
-      - Exercises all king buckets (1, 4, or 8) with distinct per-king-bucket weights
-      - Exercises all `hidden_size` hidden neurons
+      - Exercises all king buckets (1, 4, 8, or 12) with distinct per-king-bucket weights
+      - Exercises all `hidden_size` hidden neurons (SCReLU for SPK2/Legacy, Pairwise CReLU for SPK3)
       - Exercises all 8 output buckets with distinct per-bucket weights and biases
       - Includes positive & negative ft_weights, ft_bias, out_weights, and non-zero out_bias
       - Encodes material + piece-square incentives so stronger sides score higher
@@ -458,13 +547,18 @@ def generate_synthetic_nnue(
         )
     if hidden_size <= 0:
         raise ValueError(f"Unsupported hidden_size={hidden_size} (must be > 0)")
-    if is_spk2 is None:
+    if is_spk3:
+        if hidden_size % 2 != 0:
+            raise ValueError(f"SPK3 requires even hidden_size, got {hidden_size}")
+        is_spk2 = False
+    elif is_spk2 is None:
         is_spk2 = (king_buckets > 1) or (hidden_size != HIDDEN_SIZE)
 
     piece_strength = [10, 32, 33, 50, 90, 0]  # P, N, B, R, Q, K
 
+    out_per_persp = (hidden_size // 2) if is_spk3 else hidden_size
     num_ft_weights = king_buckets * BASE_INPUT_SIZE * hidden_size
-    num_bucket_weights = 2 * hidden_size
+    num_bucket_weights = 2 * out_per_persp
     ft_weights = array.array("h", [0] * num_ft_weights)
     ft_bias = array.array("h", [0] * hidden_size)
     out_weights = [array.array("h", [0] * num_bucket_weights) for _ in range(OUTPUT_BUCKETS)]
@@ -503,7 +597,7 @@ def generate_synthetic_nnue(
     # Distinct per-bucket output weights & biases across all 8 buckets, strictly within [-127, 127]
     for b in range(OUTPUT_BUCKETS):
         bw = out_weights[b]
-        for j in range(hidden_size):
+        for j in range(out_per_persp):
             if j % 4 == 0:
                 wu = 16 + ((j + b * 3) % 16) + b
             elif j % 4 == 1:
@@ -513,7 +607,7 @@ def generate_synthetic_nnue(
             else:
                 wu = 10 + ((j + b * 7) % 9) + b
             bw[j] = max(-127, min(127, wu))
-            bw[hidden_size + j] = max(-127, min(127, -wu // 2))
+            bw[out_per_persp + j] = max(-127, min(127, -wu // 2))
         # Distinct non-zero tempo bias per bucket (~ +5 to +13 cp)
         out_bias[b] = 204 + b * 48
 
@@ -523,9 +617,10 @@ def generate_synthetic_nnue(
         out_weights=out_weights,
         out_bias=out_bias,
         king_buckets=king_buckets,
-        is_spk2=is_spk2,
+        is_spk2=bool(is_spk2),
         hidden_size=hidden_size,
-        header_meta=(QA, QB, SCALE) if is_spk2 else (0, 0, 0),
+        header_meta=(QA, QB, SCALE) if (is_spk2 or is_spk3) else (0, 0, 0),
+        is_spk3=is_spk3,
     )
     raw = model.to_bytes()
     out_dir = os.path.dirname(os.path.abspath(out_path))
@@ -627,25 +722,38 @@ def verify_file(
 
     size = len(data)
     try:
-        is_spk2, kb, hid, ob, payload_off, header_meta = inspect_header(data)
+        fmt, kb, hid, ob, payload_off, header_meta = inspect_header(data)
     except ValueError as exc:
         print(f"[FAIL] {exc}")
         return False
 
-    total_i16 = expected_i16_count(kb, hid)
-    expected_bytes = expected_file_bytes(kb, is_spk2, hid)
+    is_spk2 = fmt == "spk2"
+    is_spk3 = fmt == "spk3"
+    has_header = is_spk2 or is_spk3
+    total_i16 = expected_i16_count(kb, hid, is_spk3=is_spk3)
+    expected_bytes = expected_file_bytes(kb, is_spk2, hid, is_spk3=is_spk3)
     input_total = kb * BASE_INPUT_SIZE
     qa_h, qb_h, scale_h = header_meta
-    if is_spk2:
+    if is_spk3:
+        meta_str = f"qa={qa_h}, qb={qb_h}, scale={scale_h}"
+        fmt_label = f"SPK3 v3 Pairwise (kb={kb}, hidden={hid}, header={SPK3_HEADER_BYTES}B, {meta_str})"
+    elif is_spk2:
         meta_str = f"qa={qa_h}, qb={qb_h}, scale={scale_h}" if header_meta != (0, 0, 0) else "meta=legacy-zero"
-        fmt_label = f"SPK2 v2 (kb={kb}, hidden={hid}, header={SPK2_HEADER_BYTES}B, {meta_str})"
+        fmt_label = f"SPK2 v2 SCReLU (kb={kb}, hidden={hid}, header={SPK2_HEADER_BYTES}B, {meta_str})"
     else:
         fmt_label = "Legacy v1 (headerless, kb=1, hidden=512)"
-    arch_str = (
-        f"({kb}x{BASE_INPUT_SIZE}={input_total}->{hid})x2->{ob}"
-        if kb > 1
-        else f"({BASE_INPUT_SIZE}->{hid})x2->{ob}"
-    )
+    if is_spk3:
+        arch_str = (
+            f"({kb}x{BASE_INPUT_SIZE}={input_total}->{hid}->{hid // 2}pw)x2->{ob}"
+            if kb > 1
+            else f"({BASE_INPUT_SIZE}->{hid}->{hid // 2}pw)x2->{ob}"
+        )
+    else:
+        arch_str = (
+            f"({kb}x{BASE_INPUT_SIZE}={input_total}->{hid})x2->{ob}"
+            if kb > 1
+            else f"({BASE_INPUT_SIZE}->{hid})x2->{ob}"
+        )
 
     print(f"Format   : {fmt_label}")
     print(
@@ -654,9 +762,9 @@ def verify_file(
         f"arch={arch_str})"
     )
 
-    if is_spk2 and header_meta not in ((0, 0, 0), (QA, QB, SCALE)):
+    if has_header and header_meta not in ((0, 0, 0), (QA, QB, SCALE)):
         print(
-            f"[WARN] Non-standard SPK2 quant header (qa={qa_h}, qb={qb_h}, scale={scale_h}); "
+            f"[WARN] Non-standard {fmt.upper()} quant header (qa={qa_h}, qb={qb_h}, scale={scale_h}); "
             f"expected (0, 0, 0) or ({QA}, {QB}, {SCALE})"
         )
 
@@ -750,6 +858,44 @@ def verify_file(
         (1, 34, 8, 5, 0),  # c5 (black rel c4) -> ranks 2..3 center, no mirror
         (1, 29, 8, 6, 7),  # f4 (black rel f5) -> ranks 4..5, mirrored
         (1, 10, 8, 7, 0),  # c2 (black rel c7) -> ranks 6..7, no mirror
+        # kb=12 full 12-bucket boundary checks (separates a1, b1, c1, d1 on rank 0)
+        (0, 0, 12, 0, 0),   # a1 -> rank 0, mfile 0, no mirror
+        (0, 7, 12, 0, 7),   # h1 -> rank 0, mfile 0, mirrored
+        (0, 1, 12, 1, 0),   # b1 -> rank 0, mfile 1, no mirror
+        (0, 6, 12, 1, 7),   # g1 -> rank 0, mfile 1, mirrored
+        (0, 2, 12, 2, 0),   # c1 -> rank 0, mfile 2, no mirror
+        (0, 5, 12, 2, 7),   # f1 -> rank 0, mfile 2, mirrored
+        (0, 3, 12, 3, 0),   # d1 -> rank 0, mfile 3, no mirror
+        (0, 4, 12, 3, 7),   # e1 -> rank 0, mfile 3, mirrored
+        (0, 8, 12, 4, 0),   # a2 -> rank 1 flank, no mirror
+        (0, 15, 12, 4, 7),  # h2 -> rank 1 flank, mirrored
+        (0, 10, 12, 5, 0),  # c2 -> rank 1 center, no mirror
+        (0, 12, 12, 5, 7),  # e2 -> rank 1 center, mirrored
+        (0, 16, 12, 6, 0),  # a3 -> rank 2 flank, no mirror
+        (0, 22, 12, 6, 7),  # g3 -> rank 2 flank, mirrored
+        (0, 18, 12, 7, 0),  # c3 -> rank 2 center, no mirror
+        (0, 20, 12, 7, 7),  # e3 -> rank 2 center, mirrored
+        (0, 24, 12, 8, 0),  # a4 -> rank 3 flank, no mirror
+        (0, 30, 12, 8, 7),  # g4 -> rank 3 flank, mirrored
+        (0, 26, 12, 9, 0),  # c4 -> rank 3 center, no mirror
+        (0, 28, 12, 9, 7),  # e4 -> rank 3 center, mirrored
+        (0, 32, 12, 10, 0), # a5 -> ranks 4..5, no mirror
+        (0, 47, 12, 10, 7), # h6 -> ranks 4..5, mirrored
+        (0, 48, 12, 11, 0), # a7 -> ranks 6..7, no mirror
+        (0, 63, 12, 11, 7), # h8 -> ranks 6..7, mirrored
+        (1, 56, 12, 0, 0),  # a8 (black rel a1) -> rank 0, mfile 0
+        (1, 63, 12, 0, 7),  # h8 (black rel h1) -> rank 0, mfile 0, mirrored
+        (1, 62, 12, 1, 7),  # g8 (black rel g1) -> rank 0, mfile 1, mirrored
+        (1, 58, 12, 2, 0),  # c8 (black rel c1) -> rank 0, mfile 2
+        (1, 60, 12, 3, 7),  # e8 (black rel e1) -> rank 0, mfile 3, mirrored
+        (1, 54, 12, 4, 7),  # g7 (black rel g2) -> rank 1 flank, mirrored
+        (1, 51, 12, 5, 0),  # d7 (black rel d2) -> rank 1 center
+        (1, 46, 12, 6, 7),  # g6 (black rel g3) -> rank 2 flank, mirrored
+        (1, 43, 12, 7, 0),  # d6 (black rel d3) -> rank 2 center
+        (1, 38, 12, 8, 7),  # g5 (black rel g4) -> rank 3 flank, mirrored
+        (1, 34, 12, 9, 0),  # c5 (black rel c4) -> rank 3 center
+        (1, 29, 12, 10, 7), # f4 (black rel f5) -> ranks 4..5, mirrored
+        (1, 10, 12, 11, 0), # c2 (black rel c7) -> ranks 6..7
     ]
     for persp, ksq, kbc, exp_kb, exp_m in kb_cases:
         got_kb, got_m = king_bucket_and_mirror(persp, ksq, kbc)
@@ -759,6 +905,20 @@ def verify_file(
                 f"({got_kb}, {got_m}), expected ({exp_kb}, {exp_m})"
             )
             ok = False
+
+    # Verify rust_div_i32 matches C/Rust truncation-toward-zero int(x / d) on signed i32 values
+    for test_x in (
+        0, 1, -1, 254, -254, 255, -255, 256, -256,
+        16319, -16319, 16320, -16320, 16321, -16321,
+        2_000_000_000, -2_000_000_000, 2_147_483_647, -2_147_483_647,
+    ):
+        for test_d in (QA, QA * QB):
+            if rust_div_i32(test_x, test_d) != int(test_x / test_d):
+                print(
+                    f"[FAIL] rust_div_i32({test_x}, {test_d})={rust_div_i32(test_x, test_d)} "
+                    f"!= int(x/d)={int(test_x / test_d)}"
+                )
+                ok = False
 
     # Weight statistics & sanity checks
     ft_w_s = array_stats(model.ft_weights)
@@ -815,8 +975,9 @@ def verify_file(
     else:
         print(f"[PASS] AVX2 i16 multiply safety: max(|out_weights|) = {max_abs_out} <= 128")
 
-    # Exact integer SCReLU evaluation across test positions + perspective/file mirror symmetry
-    print("\n--- Exact Integer SCReLU Inference (src/nnue.rs math) ---")
+    # Exact integer evaluation across test positions + perspective/file mirror symmetry
+    act_label = "Pairwise CReLU (SPK3)" if model.is_spk3 else "SCReLU"
+    print(f"\n--- Exact Integer {act_label} Inference (src/nnue.rs math) ---")
     py_scores: Dict[str, int] = {}
     buckets_seen = set()
     king_buckets_seen = set()
@@ -886,7 +1047,7 @@ def verify_file(
         print("[FAIL] Scalar vs AVX2 i16 dot-product divergence detected!")
         ok = False
     else:
-        print("[PASS] Scalar and AVX2 SCReLU integer arithmetic match bit-for-bit")
+        print(f"[PASS] Scalar and AVX2 {act_label} integer arithmetic match bit-for-bit")
 
     if any_acc_wrap:
         print("[WARN] i16 accumulator wrapped on at least one test position")
@@ -952,7 +1113,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=(
             "Verify Spike Multi-Bucket quantized i16 NNUE files "
-            "(supports both legacy v1 headerless and SPK2 v2 king-bucketed formats; stdlib-only)."
+            "(supports legacy v1 headerless, SPK2 v2 SCReLU, and SPK3 v3 Pairwise CReLU; stdlib-only)."
         )
     )
     ap.add_argument(
@@ -964,7 +1125,7 @@ def main() -> int:
     ap.add_argument(
         "--file",
         default="",
-        help="Path to an existing .nnue file to verify (auto-detects legacy v1 vs SPK2 v2)",
+        help="Path to an existing .nnue file to verify (auto-detects legacy v1 vs SPK2 v2 vs SPK3 v3)",
     )
     ap.add_argument(
         "--generate",
@@ -976,7 +1137,7 @@ def main() -> int:
         type=int,
         choices=list(SUPPORTED_KING_BUCKETS),
         default=4,
-        help="King buckets for synthetic generation: 1, 4 (default), or 8",
+        help="King buckets for synthetic generation: 1, 4 (default), 8, or 12",
     )
     ap.add_argument(
         "--hidden",
@@ -986,7 +1147,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--format",
-        choices=["auto", "spk2", "legacy"],
+        choices=["auto", "spk2", "spk3", "legacy"],
         default="auto",
         help="Binary format for synthetic generation (default: auto -> spk2 for kb>1 or hidden!=512)",
     )
@@ -1011,10 +1172,15 @@ def main() -> int:
     if args.format == "legacy" and (args.king_buckets != 1 or args.hidden != HIDDEN_SIZE):
         print("[FAIL] --format legacy only supports --king-buckets 1 --hidden 512")
         return 1
+    synth_is_spk3 = args.format == "spk3"
     synth_is_spk2 = (
-        (args.king_buckets > 1 or args.hidden != HIDDEN_SIZE)
-        if args.format == "auto"
-        else (args.format == "spk2")
+        False
+        if synth_is_spk3
+        else (
+            (args.king_buckets > 1 or args.hidden != HIDDEN_SIZE)
+            if args.format == "auto"
+            else (args.format == "spk2")
+        )
     )
 
     target_file = args.file or args.positional_file
@@ -1025,6 +1191,7 @@ def main() -> int:
             king_buckets=args.king_buckets,
             is_spk2=synth_is_spk2,
             hidden_size=args.hidden,
+            is_spk3=synth_is_spk3,
         )
         ok = verify_file(
             args.generate,
@@ -1050,6 +1217,7 @@ def main() -> int:
             king_buckets=args.king_buckets,
             is_spk2=synth_is_spk2,
             hidden_size=args.hidden,
+            is_spk3=synth_is_spk3,
         )
         ok = verify_file(
             tmp_path,

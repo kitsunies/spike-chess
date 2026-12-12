@@ -21,7 +21,7 @@ pub const HIDDEN_SIZE: usize = 1024;
 pub const HIDDEN_SIZE: usize = 768;
 #[cfg(all(not(feature = "hidden-1024"), not(feature = "hidden-768")))]
 pub const HIDDEN_SIZE: usize = 512;
-pub const MAX_KING_BUCKETS: usize = 8;
+pub const MAX_KING_BUCKETS: usize = 12;
 pub const OUTPUT_BUCKETS: usize = 8;
 pub const QA: i32 = 255;
 pub const QB: i32 = 64;
@@ -30,6 +30,7 @@ pub const SCALE: i32 = 400;
 const _: () = assert!(HIDDEN_SIZE % 128 == 0);
 
 pub const SPK2_MAGIC: &[u8; 4] = b"SPK2";
+pub const SPK3_MAGIC: &[u8; 4] = b"SPK3";
 pub const SPK2_HEADER_BYTES: usize = 16;
 
 pub const LEGACY_PAYLOAD_BYTES: usize =
@@ -55,7 +56,16 @@ pub fn king_bucket_and_mirror(perspective: usize, king_sq: usize, king_buckets: 
     let rank = rel_sq >> 3;
     let mirror = if file >= 4 { 7 } else { 0 };
     let mfile = file ^ mirror; // 0..3
-    let bucket = if king_buckets >= 8 {
+    let bucket = if king_buckets >= 12 {
+        match rank {
+            0 => mfile, // 0, 1, 2, 3 (a1, b1, c1, d1 all separate!)
+            1 => if mfile <= 1 { 4 } else { 5 },
+            2 => if mfile <= 1 { 6 } else { 7 },
+            3 => if mfile <= 1 { 8 } else { 9 },
+            4 | 5 => 10,
+            _ => 11,
+        }
+    } else if king_buckets >= 8 {
         if rank == 0 {
             if mfile <= 1 { 0 } else { 1 }
         } else if rank == 1 {
@@ -103,10 +113,19 @@ pub struct AlignedRow(pub [i16; HIDDEN_SIZE]);
 #[repr(C, align(32))]
 pub struct NnueNetwork {
     pub king_buckets: usize,
+    pub is_pairwise: bool, // false = SPK2/legacy SCReLU, true = SPK3 Pairwise CReLU (H/2 out weights/persp)
     pub ft_weights: Vec<AlignedRow>, // len = king_buckets * 768, 32-byte aligned!
     pub ft_bias: [i16; HIDDEN_SIZE],
     pub out_weights: [[[i16; HIDDEN_SIZE]; 2]; OUTPUT_BUCKETS],
     pub out_bias: [i16; OUTPUT_BUCKETS],
+}
+
+#[derive(Copy, Clone, Default)]
+pub struct DirtyMove {
+    pub mv: Move,
+    pub us: u8,
+    pub moved: Piece,
+    pub captured: Piece,
 }
 
 #[derive(Clone)]
@@ -115,6 +134,8 @@ pub struct Accumulator {
     pub vals: [[i16; HIDDEN_SIZE]; 2],
     pub kb: [u8; 2],
     pub mirror: [u8; 2],
+    pub computed: [bool; 2],
+    pub dirty: DirtyMove,
 }
 
 impl Default for Accumulator {
@@ -123,6 +144,8 @@ impl Default for Accumulator {
             vals: [[0; HIDDEN_SIZE]; 2],
             kb: [0; 2],
             mirror: [0; 2],
+            computed: [false; 2],
+            dirty: DirtyMove::default(),
         }
     }
 }
@@ -135,21 +158,24 @@ static EMBEDDED_NET: OnceLock<Arc<NnueNetwork>> = OnceLock::new();
 static _UNUSED_ONCE: OnceLock<()> = OnceLock::new();
 
 pub fn parse_bytes(bytes: &[u8]) -> Result<Arc<NnueNetwork>, String> {
-    let (king_buckets, mut off) = if bytes.len() >= SPK2_HEADER_BYTES && &bytes[0..4] == SPK2_MAGIC {
+    let (king_buckets, is_pairwise, mut off) = if bytes.len() >= SPK2_HEADER_BYTES
+        && (&bytes[0..4] == SPK2_MAGIC || &bytes[0..4] == SPK3_MAGIC)
+    {
+        let pairwise = &bytes[0..4] == SPK3_MAGIC;
         let kb = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
         let hid = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         let ob = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
         if hid != HIDDEN_SIZE
             || ob != OUTPUT_BUCKETS
-            || (kb != 1 && kb != 4 && kb != 8)
+            || (kb != 1 && kb != 4 && kb != 8 && kb != 12)
         {
             return Err(format!(
-                "Unsupported SPK2 dims: kb={kb}, hidden={hid}, out_buckets={ob} (compiled hidden={HIDDEN_SIZE})"
+                "Unsupported SPK2/3 dims: kb={kb}, hidden={hid}, out_buckets={ob} (compiled hidden={HIDDEN_SIZE})"
             ));
         }
-        (kb, SPK2_HEADER_BYTES)
+        (kb, pairwise, SPK2_HEADER_BYTES)
     } else if bytes.len() >= LEGACY_PAYLOAD_BYTES {
-        (1usize, 0usize)
+        (1usize, false, 0usize)
     } else {
         return Err(format!(
             "NNUE file too small: got {} bytes, expected >= {LEGACY_PAYLOAD_BYTES}",
@@ -157,8 +183,9 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Arc<NnueNetwork>, String> {
         ));
     };
 
+    let out_dim = if is_pairwise { HIDDEN_SIZE / 2 } else { HIDDEN_SIZE };
     let input_total = king_buckets * BASE_INPUT_SIZE;
-    let payload_i16 = input_total * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (2 * HIDDEN_SIZE + 1);
+    let payload_i16 = input_total * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * (2 * out_dim + 1);
     let expected_len = off + payload_i16 * 2;
     if bytes.len() < expected_len {
         return Err(format!(
@@ -187,7 +214,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Arc<NnueNetwork>, String> {
     let mut out_bias = [0i16; OUTPUT_BUCKETS];
     for b in 0..OUTPUT_BUCKETS {
         for p in 0..2 {
-            for j in 0..HIDDEN_SIZE {
+            for j in 0..out_dim {
                 out_weights[b][p][j] = read_i16(bytes, &mut off);
             }
         }
@@ -196,6 +223,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Arc<NnueNetwork>, String> {
 
     Ok(Arc::new(NnueNetwork {
         king_buckets,
+        is_pairwise,
         ft_weights,
         ft_bias,
         out_weights,
@@ -250,6 +278,7 @@ unsafe fn vec_add_i16(dst: &mut [i16; HIDDEN_SIZE], delta: &[i16; HIDDEN_SIZE]) 
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[target_feature(enable = "avx2")]
+#[allow(dead_code)]
 #[inline]
 unsafe fn vec_sub_i16(dst: &mut [i16; HIDDEN_SIZE], delta: &[i16; HIDDEN_SIZE]) {
     use core::arch::x86_64::*;
@@ -269,6 +298,7 @@ unsafe fn vec_sub_i16(dst: &mut [i16; HIDDEN_SIZE], delta: &[i16; HIDDEN_SIZE]) 
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[target_feature(enable = "avx2")]
+#[allow(dead_code)]
 #[inline]
 unsafe fn vec_sub_add_i16(
     dst: &mut [i16; HIDDEN_SIZE],
@@ -289,6 +319,138 @@ unsafe fn vec_sub_add_i16(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn vec_copy_sub_add_i16(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    sub_v: &[i16; HIDDEN_SIZE],
+    add_v: &[i16; HIDDEN_SIZE],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut i = 0;
+        while i < HIDDEN_SIZE {
+            let a = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            let s = _mm256_loadu_si256(sub_v.as_ptr().add(i) as *const __m256i);
+            let ad = _mm256_loadu_si256(add_v.as_ptr().add(i) as *const __m256i);
+            let res = _mm256_add_epi16(_mm256_sub_epi16(a, s), ad);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, res);
+            i += 16;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn vec_copy_sub_sub_add_i16(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    sub1: &[i16; HIDDEN_SIZE],
+    sub2: &[i16; HIDDEN_SIZE],
+    add_v: &[i16; HIDDEN_SIZE],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut i = 0;
+        while i < HIDDEN_SIZE {
+            let a = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            let s1 = _mm256_loadu_si256(sub1.as_ptr().add(i) as *const __m256i);
+            let s2 = _mm256_loadu_si256(sub2.as_ptr().add(i) as *const __m256i);
+            let ad = _mm256_loadu_si256(add_v.as_ptr().add(i) as *const __m256i);
+            let res = _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(a, s1), s2), ad);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, res);
+            i += 16;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn vec_copy_sub_add_sub_add_i16(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    s1: &[i16; HIDDEN_SIZE],
+    a1: &[i16; HIDDEN_SIZE],
+    s2: &[i16; HIDDEN_SIZE],
+    a2: &[i16; HIDDEN_SIZE],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut i = 0;
+        while i < HIDDEN_SIZE {
+            let mut r = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            r = _mm256_sub_epi16(r, _mm256_loadu_si256(s1.as_ptr().add(i) as *const __m256i));
+            r = _mm256_add_epi16(r, _mm256_loadu_si256(a1.as_ptr().add(i) as *const __m256i));
+            r = _mm256_sub_epi16(r, _mm256_loadu_si256(s2.as_ptr().add(i) as *const __m256i));
+            r = _mm256_add_epi16(r, _mm256_loadu_si256(a2.as_ptr().add(i) as *const __m256i));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, r);
+            i += 16;
+        }
+    }
+}
+
+#[inline(always)]
+fn copy_sub_add_row(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    sub_v: &[i16; HIDDEN_SIZE],
+    add_v: &[i16; HIDDEN_SIZE],
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        vec_copy_sub_add_i16(dst, src, sub_v, add_v);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    for j in 0..HIDDEN_SIZE {
+        dst[j] = src[j].wrapping_sub(sub_v[j]).wrapping_add(add_v[j]);
+    }
+}
+
+#[inline(always)]
+fn copy_sub_sub_add_row(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    sub1: &[i16; HIDDEN_SIZE],
+    sub2: &[i16; HIDDEN_SIZE],
+    add_v: &[i16; HIDDEN_SIZE],
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        vec_copy_sub_sub_add_i16(dst, src, sub1, sub2, add_v);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    for j in 0..HIDDEN_SIZE {
+        dst[j] = src[j].wrapping_sub(sub1[j]).wrapping_sub(sub2[j]).wrapping_add(add_v[j]);
+    }
+}
+
+#[inline(always)]
+fn copy_sub_add_sub_add_row(
+    dst: &mut [i16; HIDDEN_SIZE],
+    src: &[i16; HIDDEN_SIZE],
+    s1: &[i16; HIDDEN_SIZE],
+    a1: &[i16; HIDDEN_SIZE],
+    s2: &[i16; HIDDEN_SIZE],
+    a2: &[i16; HIDDEN_SIZE],
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        vec_copy_sub_add_sub_add_i16(dst, src, s1, a1, s2, a2);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    for j in 0..HIDDEN_SIZE {
+        dst[j] = src[j]
+            .wrapping_sub(s1[j])
+            .wrapping_add(a1[j])
+            .wrapping_sub(s2[j])
+            .wrapping_add(a2[j]);
+    }
+}
+
 #[inline(always)]
 fn add_row(dst: &mut [i16; HIDDEN_SIZE], row: &[i16; HIDDEN_SIZE]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -301,6 +463,7 @@ fn add_row(dst: &mut [i16; HIDDEN_SIZE], row: &[i16; HIDDEN_SIZE]) {
     }
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn sub_row(dst: &mut [i16; HIDDEN_SIZE], row: &[i16; HIDDEN_SIZE]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -313,6 +476,7 @@ fn sub_row(dst: &mut [i16; HIDDEN_SIZE], row: &[i16; HIDDEN_SIZE]) {
     }
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn sub_add_row(
     dst: &mut [i16; HIDDEN_SIZE],
@@ -623,6 +787,64 @@ fn screlu_dot_scalar(acc: &[i16; HIDDEN_SIZE], weights: &[i16; HIDDEN_SIZE]) -> 
     sum
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pairwise_dot_avx2(acc: &[i16; HIDDEN_SIZE], weights: &[i16; HIDDEN_SIZE]) -> i32 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let half = HIDDEN_SIZE / 2;
+        let zero = _mm256_setzero_si256();
+        let max_v = _mm256_set1_epi16(QA as i16);
+        let mut sum0 = _mm256_setzero_si256();
+        let mut sum1 = _mm256_setzero_si256();
+
+        let mut i = 0;
+        while i < half {
+            let a0 = _mm256_loadu_si256(acc.as_ptr().add(i) as *const __m256i);
+            let b0 = _mm256_loadu_si256(acc.as_ptr().add(i + half) as *const __m256i);
+            let w0 = _mm256_loadu_si256(weights.as_ptr().add(i) as *const __m256i);
+            let ca0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), max_v);
+            let cb0 = _mm256_min_epi16(_mm256_max_epi16(b0, zero), max_v);
+            let pw0 = _mm256_mullo_epi16(ca0, w0);
+            sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(cb0, pw0));
+
+            let a1 = _mm256_loadu_si256(acc.as_ptr().add(i + 16) as *const __m256i);
+            let b1 = _mm256_loadu_si256(acc.as_ptr().add(i + 16 + half) as *const __m256i);
+            let w1 = _mm256_loadu_si256(weights.as_ptr().add(i + 16) as *const __m256i);
+            let ca1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), max_v);
+            let cb1 = _mm256_min_epi16(_mm256_max_epi16(b1, zero), max_v);
+            let pw1 = _mm256_mullo_epi16(ca1, w1);
+            sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(cb1, pw1));
+
+            i += 32;
+        }
+
+        let sum = _mm256_add_epi32(sum0, sum1);
+        let lo = _mm256_castsi256_si128(sum);
+        let hi = _mm256_extracti128_si256(sum, 1);
+        let s128 = _mm_add_epi32(lo, hi);
+        let shuf = _mm_shuffle_epi32(s128, 0b01_00_11_10);
+        let s64 = _mm_add_epi32(s128, shuf);
+        let shuf2 = _mm_shuffle_epi32(s64, 0b00_00_00_01);
+        let s32 = _mm_add_epi32(s64, shuf2);
+        _mm_cvtsi128_si32(s32)
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[inline]
+fn pairwise_dot_scalar(acc: &[i16; HIDDEN_SIZE], weights: &[i16; HIDDEN_SIZE]) -> i32 {
+    let half = HIDDEN_SIZE / 2;
+    let mut sum = 0i32;
+    for i in 0..half {
+        let ca = (acc[i] as i32).clamp(0, QA);
+        let cb = (acc[i + half] as i32).clamp(0, QA);
+        sum += ca * cb * (weights[i] as i32);
+    }
+    sum
+}
+
 #[inline]
 fn eval_from_acc(acc: &Accumulator, net: &NnueNetwork, side: Color, piece_count: u32) -> i32 {
     let bucket = output_bucket(piece_count);
@@ -631,16 +853,31 @@ fn eval_from_acc(acc: &Accumulator, net: &NnueNetwork, side: Color, piece_count:
     } else {
         (&acc.vals[1], &acc.vals[0])
     };
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    let sum = unsafe {
-        screlu_dot_avx2(us_acc, &net.out_weights[bucket][0])
-            + screlu_dot_avx2(them_acc, &net.out_weights[bucket][1])
-    };
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    let sum = screlu_dot_scalar(us_acc, &net.out_weights[bucket][0])
-        + screlu_dot_scalar(them_acc, &net.out_weights[bucket][1]);
-
-    (sum / QA + net.out_bias[bucket] as i32) * SCALE / (QA * QB)
+    if net.is_pairwise {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let (s_us, s_them) = unsafe {
+            (
+                pairwise_dot_avx2(us_acc, &net.out_weights[bucket][0]),
+                pairwise_dot_avx2(them_acc, &net.out_weights[bucket][1]),
+            )
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        let (s_us, s_them) = (
+            pairwise_dot_scalar(us_acc, &net.out_weights[bucket][0]),
+            pairwise_dot_scalar(them_acc, &net.out_weights[bucket][1]),
+        );
+        (s_us / QA + s_them / QA + net.out_bias[bucket] as i32) * SCALE / (QA * QB)
+    } else {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let sum = unsafe {
+            screlu_dot_avx2(us_acc, &net.out_weights[bucket][0])
+                + screlu_dot_avx2(them_acc, &net.out_weights[bucket][1])
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        let sum = screlu_dot_scalar(us_acc, &net.out_weights[bucket][0])
+            + screlu_dot_scalar(them_acc, &net.out_weights[bucket][1]);
+        (sum / QA + net.out_bias[bucket] as i32) * SCALE / (QA * QB)
+    }
 }
 
 #[allow(dead_code)]
@@ -672,6 +909,7 @@ impl NnueState {
         let acc = &mut self.stack[0];
         refresh_perspective_finny(acc, &mut self.finny, net, board, 0);
         refresh_perspective_finny(acc, &mut self.finny, net, board, 1);
+        acc.computed = [true, true];
     }
 
     #[inline(always)]
@@ -679,98 +917,140 @@ impl NnueState {
         self.net.is_some()
     }
 
-    /// Call AFTER `board.make_move(m)` succeeds, passing pre-move `moved` piece and `captured` piece!
-    /// Uses fast incremental AVX2 updates unless the moving king crossed a king-bucket / mirror boundary,
-    /// in which case the L1-resident Finny Table diffs only changed pieces for that perspective.
-    #[inline]
+    /// Lazy O(1) move push: records the tiny 8-byte dirty delta without copying or running AVX2.
+    /// Accumulators are materialized on-demand inside `evaluate()` via fused single-pass AVX2 updates
+    /// (or a single Finny Table refresh if a king-bucket / mirror flip occurred on the path).
+    #[inline(always)]
     pub fn push_after_move(&mut self, board_after: &Board, m: Move, moved: Piece, captured: Piece) {
-        let Some(ref net) = self.net else { return };
+        if self.net.is_none() {
+            return;
+        }
         let next_ply = self.ply + 1;
-
-        let us = board_after.side.flip(); // side that just moved
-        let them = board_after.side;
-        let us_i = us.index();
-        let them_i = them.index();
-        let from = m.from_sq();
-        let to = m.to_sq();
-        let flags = m.flags();
-
-        let (prev_slice, next_slice) = self.stack.split_at_mut(next_ply);
-        let prev = &prev_slice[self.ply];
-        let acc = &mut next_slice[0];
-
-        // Check if our own perspective needs a Finny refresh due to king bucket or mirror flip
-        let refresh_us = if moved == Piece::King && net.king_buckets > 1 {
-            let (new_kb, new_m) = king_bucket_and_mirror(us_i, to, net.king_buckets);
-            new_kb as u8 != prev.kb[us_i] || new_m as u8 != prev.mirror[us_i]
-        } else {
-            false
+        let acc = &mut self.stack[next_ply];
+        acc.computed = [false, false];
+        acc.dirty = DirtyMove {
+            mv: m,
+            us: board_after.side.flip().index() as u8,
+            moved,
+            captured,
         };
+        self.ply = next_ply;
+    }
 
-        if refresh_us {
-            acc.vals[them_i] = prev.vals[them_i];
-            acc.kb[them_i] = prev.kb[them_i];
-            acc.mirror[them_i] = prev.mirror[them_i];
-        } else {
-            *acc = prev.clone();
+    #[inline]
+    fn materialize_perspective(&mut self, board: &Board, persp: usize) {
+        let Some(ref net) = self.net else { return };
+        if self.stack[self.ply].computed[persp] {
+            return;
         }
 
-        let dest_piece = if m.is_promotion() {
-            m.promo_piece()
-        } else {
-            moved
-        };
+        // Walk back to the nearest computed ancestor
+        let mut base = self.ply;
+        while base > 0 && !self.stack[base].computed[persp] {
+            base -= 1;
+        }
 
-        for persp in 0..2 {
-            if persp == us_i && refresh_us {
-                refresh_perspective_finny(acc, &mut self.finny, net, board_after, persp);
-                continue;
+        // Check if any move in (base+1)..=self.ply caused a king-bucket or mirror flip for `persp`
+        let mut need_refresh = !self.stack[base].computed[persp];
+        if !need_refresh && net.king_buckets > 1 {
+            let cur_kb = self.stack[base].kb[persp];
+            let cur_m = self.stack[base].mirror[persp];
+            for k in (base + 1)..=self.ply {
+                let d = self.stack[k].dirty;
+                if d.us as usize == persp && d.moved == Piece::King {
+                    let (new_kb, new_m) = king_bucket_and_mirror(persp, d.mv.to_sq(), net.king_buckets);
+                    if new_kb as u8 != cur_kb || new_m as u8 != cur_m {
+                        need_refresh = true;
+                        break;
+                    }
+                }
             }
-            let kb = acc.kb[persp] as usize;
-            let mirror = acc.mirror[persp] as usize;
+        }
 
-            // Remove captured piece
-            if flags == Move::FLAG_EP_CAPTURE {
-                let cap_sq = if us == Color::White { to - 8 } else { to + 8 };
-                let idx = feature_index(persp, kb, mirror, them_i, Piece::Pawn.index(), cap_sq);
-                sub_row(&mut acc.vals[persp], &net.ft_weights[idx].0);
-            } else if captured != Piece::None {
-                let idx = feature_index(persp, kb, mirror, them_i, captured.index(), to);
-                sub_row(&mut acc.vals[persp], &net.ft_weights[idx].0);
-            }
+        if need_refresh {
+            refresh_perspective_finny(&mut self.stack[self.ply], &mut self.finny, net, board, persp);
+            self.stack[self.ply].computed[persp] = true;
+            return;
+        }
 
-            // Move / promote own piece
-            let idx_from = feature_index(persp, kb, mirror, us_i, moved.index(), from);
+        // Fused single-pass incremental updates forward from `base` to `self.ply`
+        for k in (base + 1)..=self.ply {
+            let (prev_slice, next_slice) = self.stack.split_at_mut(k);
+            let prev = &prev_slice[k - 1];
+            let acc = &mut next_slice[0];
+            let kb = prev.kb[persp] as usize;
+            let mirror = prev.mirror[persp] as usize;
+            acc.kb[persp] = prev.kb[persp];
+            acc.mirror[persp] = prev.mirror[persp];
+
+            let d = acc.dirty;
+            let us_i = d.us as usize;
+            let them_i = us_i ^ 1;
+            let from = d.mv.from_sq();
+            let to = d.mv.to_sq();
+            let flags = d.mv.flags();
+            let dest_piece = if d.mv.is_promotion() {
+                d.mv.promo_piece()
+            } else {
+                d.moved
+            };
+
+            let idx_from = feature_index(persp, kb, mirror, us_i, d.moved.index(), from);
             let idx_to = feature_index(persp, kb, mirror, us_i, dest_piece.index(), to);
-            sub_add_row(
-                &mut acc.vals[persp],
-                &net.ft_weights[idx_from].0,
-                &net.ft_weights[idx_to].0,
-            );
 
-            // Castling rook move
-            if flags == Move::FLAG_KING_CASTLE {
-                let (rf, rt) = if us == Color::White { (7, 5) } else { (63, 61) };
+            if flags == Move::FLAG_EP_CAPTURE {
+                let cap_sq = if us_i == 0 { to - 8 } else { to + 8 };
+                let idx_cap = feature_index(persp, kb, mirror, them_i, Piece::Pawn.index(), cap_sq);
+                copy_sub_sub_add_row(
+                    &mut acc.vals[persp],
+                    &prev.vals[persp],
+                    &net.ft_weights[idx_cap].0,
+                    &net.ft_weights[idx_from].0,
+                    &net.ft_weights[idx_to].0,
+                );
+            } else if d.captured != Piece::None {
+                let idx_cap = feature_index(persp, kb, mirror, them_i, d.captured.index(), to);
+                copy_sub_sub_add_row(
+                    &mut acc.vals[persp],
+                    &prev.vals[persp],
+                    &net.ft_weights[idx_cap].0,
+                    &net.ft_weights[idx_from].0,
+                    &net.ft_weights[idx_to].0,
+                );
+            } else if flags == Move::FLAG_KING_CASTLE {
+                let (rf, rt) = if us_i == 0 { (7, 5) } else { (63, 61) };
                 let r_from = feature_index(persp, kb, mirror, us_i, Piece::Rook.index(), rf);
                 let r_to = feature_index(persp, kb, mirror, us_i, Piece::Rook.index(), rt);
-                sub_add_row(
+                copy_sub_add_sub_add_row(
                     &mut acc.vals[persp],
+                    &prev.vals[persp],
+                    &net.ft_weights[idx_from].0,
+                    &net.ft_weights[idx_to].0,
                     &net.ft_weights[r_from].0,
                     &net.ft_weights[r_to].0,
                 );
             } else if flags == Move::FLAG_QUEEN_CASTLE {
-                let (rf, rt) = if us == Color::White { (0, 3) } else { (56, 59) };
+                let (rf, rt) = if us_i == 0 { (0, 3) } else { (56, 59) };
                 let r_from = feature_index(persp, kb, mirror, us_i, Piece::Rook.index(), rf);
                 let r_to = feature_index(persp, kb, mirror, us_i, Piece::Rook.index(), rt);
-                sub_add_row(
+                copy_sub_add_sub_add_row(
                     &mut acc.vals[persp],
+                    &prev.vals[persp],
+                    &net.ft_weights[idx_from].0,
+                    &net.ft_weights[idx_to].0,
                     &net.ft_weights[r_from].0,
                     &net.ft_weights[r_to].0,
                 );
+            } else {
+                copy_sub_add_row(
+                    &mut acc.vals[persp],
+                    &prev.vals[persp],
+                    &net.ft_weights[idx_from].0,
+                    &net.ft_weights[idx_to].0,
+                );
             }
+            acc.computed[persp] = true;
         }
-
-        self.ply = next_ply;
     }
 
     #[inline(always)]
@@ -781,7 +1061,16 @@ impl NnueState {
     }
 
     #[inline(always)]
-    pub fn evaluate(&self, board: &Board) -> Option<i32> {
+    pub fn evaluate(&mut self, board: &Board) -> Option<i32> {
+        if self.net.is_none() {
+            return None;
+        }
+        if !self.stack[self.ply].computed[0] {
+            self.materialize_perspective(board, 0);
+        }
+        if !self.stack[self.ply].computed[1] {
+            self.materialize_perspective(board, 1);
+        }
         let net = self.net.as_ref()?;
         Some(eval_from_acc(
             &self.stack[self.ply],
@@ -846,7 +1135,8 @@ mod tests {
         mirror_flips: usize,
     }
 
-    fn assert_exact_accumulator_match(board: &Board, state: &NnueState) {
+    fn assert_exact_accumulator_match(board: &Board, state: &mut NnueState) {
+        let inc = state.evaluate(board).unwrap();
         let net = state.net.as_ref().expect("active network in NnueState");
         let mut fresh_acc = Accumulator::default();
         refresh_perspective(&mut fresh_acc, net, board, 0);
@@ -874,7 +1164,6 @@ mod tests {
             );
         }
 
-        let inc = state.evaluate(board).unwrap();
         let fresh = eval_from_acc(&fresh_acc, net, board.side, board.occ().count_ones());
         assert_eq!(
             inc,
@@ -919,6 +1208,7 @@ mod tests {
                     stats.promotions += 1;
                 }
                 state.push_after_move(board, m, moved, cap);
+                verify_incremental_rec(board, state, depth - 1, stats);
                 if moved == Piece::King {
                     let cur = &state.stack[state.ply];
                     if cur.kb[us_i] != prev_kb || cur.mirror[us_i] != prev_mirror {
@@ -928,7 +1218,6 @@ mod tests {
                         stats.mirror_flips += 1;
                     }
                 }
-                verify_incremental_rec(board, state, depth - 1, stats);
                 state.pop_move();
                 board.unmake_move(m);
             }
@@ -978,7 +1267,7 @@ mod tests {
             verify_incremental_rec(&mut b, &mut st, depth, &mut stats);
             // Re-refresh the same position immediately to test 0-diff Finny cache hit path
             st.refresh(&b);
-            assert_exact_accumulator_match(&b, &st);
+            assert_exact_accumulator_match(&b, &mut st);
         }
 
         assert!(
@@ -1037,7 +1326,7 @@ mod tests {
         let b_restore = Board::from_fen(fens[0]).unwrap();
         st.refresh(&b_restore);
         if st.is_active() {
-            assert_exact_accumulator_match(&b_restore, &st);
+            assert_exact_accumulator_match(&b_restore, &mut st);
         } else {
             assert_eq!(st.finny.net_ptr, 0);
         }
@@ -1128,5 +1417,73 @@ mod tests {
             stats.ep_captures + switch_stats.ep_captures,
             stats.promotions + switch_stats.promotions,
         );
+    }
+
+    #[test]
+    fn spk3_kb12_pairwise_and_lazy_multi_ply_exact() {
+        let _guard = TEST_NET_LOCK.lock().unwrap();
+        let mut seed = 0xDEAD_BEEF_1234_5678u64;
+        let mut next_i16 = |lim: i32| -> i16 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed as i64 % (2 * lim as i64 + 1)) - lim as i64) as i16
+        };
+        let kb = 12usize;
+        let half = HIDDEN_SIZE / 2;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(SPK3_MAGIC);
+        raw.extend_from_slice(&(kb as u16).to_le_bytes());
+        raw.extend_from_slice(&(HIDDEN_SIZE as u16).to_le_bytes());
+        raw.extend_from_slice(&(OUTPUT_BUCKETS as u16).to_le_bytes());
+        raw.extend_from_slice(&(QA as u16).to_le_bytes());
+        raw.extend_from_slice(&(QB as u16).to_le_bytes());
+        raw.extend_from_slice(&(SCALE as u16).to_le_bytes());
+        for _ in 0..(kb * BASE_INPUT_SIZE * HIDDEN_SIZE) {
+            raw.extend_from_slice(&next_i16(60).to_le_bytes());
+        }
+        for _ in 0..HIDDEN_SIZE {
+            raw.extend_from_slice(&next_i16(40).to_le_bytes());
+        }
+        for _ in 0..OUTPUT_BUCKETS {
+            for _ in 0..(2 * half) {
+                raw.extend_from_slice(&next_i16(80).to_le_bytes());
+            }
+            raw.extend_from_slice(&next_i16(200).to_le_bytes());
+        }
+        let net = parse_bytes(&raw).expect("valid synthetic SPK3 kb=12");
+        assert!(net.is_pairwise);
+        assert_eq!(net.king_buckets, 12);
+        *LOADED_NET.write().unwrap() = Some(net);
+
+        // Multi-ply lazy skip test: push 3 plies WITHOUT evaluating intermediate plies, then verify leaf matches fresh!
+        let mut b = Board::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1").unwrap();
+        let mut st = NnueState::new();
+        st.refresh(&b);
+        let mut checked = 0usize;
+        let mut l1 = MoveList::new();
+        generate_all(&b, &mut l1);
+        for &m1 in l1.as_slice().iter().take(12) {
+            let mv1 = b.mailbox[m1.from_sq()];
+            let cap1 = if m1.is_ep() { Piece::Pawn } else { b.mailbox[m1.to_sq()] };
+            if !b.make_move(m1) { continue; }
+            st.push_after_move(&b, m1, mv1, cap1);
+            let mut l2 = MoveList::new();
+            generate_all(&b, &mut l2);
+            for &m2 in l2.as_slice().iter().take(12) {
+                let mv2 = b.mailbox[m2.from_sq()];
+                let cap2 = if m2.is_ep() { Piece::Pawn } else { b.mailbox[m2.to_sq()] };
+                if !b.make_move(m2) { continue; }
+                st.push_after_move(&b, m2, mv2, cap2);
+                assert_exact_accumulator_match(&b, &mut st);
+                checked += 1;
+                st.pop_move();
+                b.unmake_move(m2);
+            }
+            st.pop_move();
+            b.unmake_move(m1);
+        }
+        *LOADED_NET.write().unwrap() = None;
+        assert!(checked > 100, "expected >100 lazy SPK3 kb=12 leaves checked, got {checked}");
     }
 }

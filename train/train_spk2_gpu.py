@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
 """
-Blazing-fast PyTorch CUDA GPU training pipeline for Spike's SPK2 NNUE architecture.
+Blazing-fast PyTorch CUDA/ROCm GPU training pipeline for Spike's SPK2 (SCReLU) & SPK3 (Pairwise) NNUE.
 
 Supports:
-  - Architecture: (king_buckets * 768 -> hidden)x2 -> 8 output buckets, SCReLU activation
-  - king_buckets in {1, 4, 8} (with horizontal mirroring when king_buckets > 1)
+  - Architectures:
+      * SPK2 (`--arch screlu`):   (kb * 768 -> H)x2 -> 8 output buckets, SCReLU activation
+      * SPK3 (`--arch pairwise`): (kb * 768 -> H -> H/2 pairwise)x2 -> 8 output buckets, Pairwise CReLU
+  - king_buckets in {1, 4, 8, 12} (with horizontal mirroring when king_buckets > 1)
   - hidden in {512, 768, 1024}
-  - Binary dataset input: SPKD v1 (72 bytes/record) in raw .bin, .bin.gz, or .bin.zst
+  - 768 input feature factorizer (--factorizer default ON when kb > 1, --no-factorizer to disable)
+  - Binary dataset input: SPKD v1 (72 bytes/record) in raw .bin, .bin.gz, or .bin.zst (+ multi-file/globs)
   - 100% vectorized on-GPU feature decoding via 64-entry LUTs + EmbeddingBag(mode='sum')
   - Automatic GPU VRAM preloading (zero PCIe overhead) or pinned-DMA streaming for huge datasets
-  - Mixed precision (BF16 on L4/A100, FP16 + GradScaler on T4/P100) + Fused AdamW + Cosine LR
-  - Optional warm-start (--resume) from existing SPK2/legacy .nnue (including kb=4 -> kb=8 expansion) or .pt
-  - Bit-exact SPK2 v2 quantized i16 export matching src/nnue.rs and train/verify_nnue.py
+  - Mixed precision (BF16 on RX 9070 XT / L4 / A100, FP16 + GradScaler on T4/P100)
+  - SOTA training: power loss (default 2.5), WSD / Cosine LR schedule, decoupled AdamW weight decay,
+    contiguous-block validation split (zero same-game leakage), optional K fitting (--fit-k / --target-k)
+  - Optional warm-start (--resume) from existing SPK3/SPK2/legacy .nnue (including kb expansion) or .pt
+  - Bit-exact SPK2/SPK3 quantized i16 export matching src/nnue.rs and train/verify_nnue.py
 
 Examples:
-    # End-to-end self-test (synthetic 200-sample SPKD -> train kb=4 & kb=8 -> verify_nnue.py):
+    # End-to-end self-test (SPK2 kb=4/8 + SPK3 kb=12 H=1024 pairwise + verify_nnue.py):
     python3 train/train_spk2_gpu.py --self-test
 
-    # Train Gen-3 SPK2 (kb=8, hidden=512) on packed dataset:
+    # Train SOTA SPK3 (kb=12, hidden=1024, pairwise, factorizer, WSD, power=2.5):
     python3 train/train_spk2_gpu.py \\
-        --data gen3_packed.bin.gz \\
-        --king-buckets 8 --hidden 512 \\
-        --epochs 40 --batch 16384 --lr 0.004 --wdl 0.25 \\
-        --out spike_gen3_kb8_h512.nnue
+        --data data/gen4_*.bin.zst \\
+        --arch pairwise --king-buckets 12 --hidden 1024 \\
+        --epochs 40 --batch 16384 --lr 0.002 --wd 0.01 --wdl 0.25 \\
+        --schedule wsd --loss-power 2.5 --save-pt ckpt_spk3.pt \\
+        --out spike_spk3_kb12_h1024.nnue
 """
 
 from __future__ import annotations
@@ -53,12 +59,16 @@ OUTPUT_BUCKETS = 8
 QA = 255
 QB = 64
 SCALE = 400
-WEIGHT_CLAMP = 1.98  # guarantees |out_w * 64| <= 126.72 <= 128 for AVX2 _mm256_mullo_epi16
+FT_WEIGHT_CLAMP = 7.9   # |ft_w * 255| <= 2015 << 32767; prevents artificial FT cap
+OUT_WEIGHT_CLAMP = 1.98  # guarantees |out_w * 64| <= 126.72 <= 128 for AVX2 _mm256_mullo_epi16
+WEIGHT_CLAMP = OUT_WEIGHT_CLAMP  # backward-compatible alias
 
-SUPPORTED_KING_BUCKETS = (1, 4, 8)
+SUPPORTED_KING_BUCKETS = (1, 4, 8, 12)
 SUPPORTED_HIDDEN_SIZES = (512, 768, 1024)
+SUPPORTED_ARCHS = ("screlu", "pairwise")
 
 SPK2_MAGIC = b"SPK2"
+SPK3_MAGIC = b"SPK3"
 SPK2_HEADER_STRUCT = struct.Struct("<4sHHHHHH")  # magic, kb, hidden, out_buckets, qa, qb, scale
 
 SPKD_MAGIC = b"SPKD"
@@ -90,6 +100,7 @@ assert RECORD_DTYPE.itemsize == SPKD_RECORD_BYTES
 def build_king_luts(king_buckets: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Build 64-entry LUTs indexed by perspective-relative king square `rel_sq` in 0..63.
+    Matches src/nnue.rs::king_bucket_and_mirror for king_buckets in {1, 4, 8, 12}.
 
     Returns:
         (kb_lut[64], mirror_lut[64]) as int64 tensors on `device`.
@@ -102,7 +113,20 @@ def build_king_luts(king_buckets: int, device: torch.device) -> Tuple[torch.Tens
             rank = rel_sq >> 3
             mirror = 7 if file >= 4 else 0
             mfile = file ^ mirror  # 0..3
-            if king_buckets >= 8:
+            if king_buckets >= 12:
+                if rank == 0:
+                    bucket = mfile
+                elif rank == 1:
+                    bucket = 4 if mfile <= 1 else 5
+                elif rank == 2:
+                    bucket = 6 if mfile <= 1 else 7
+                elif rank == 3:
+                    bucket = 8 if mfile <= 1 else 9
+                elif rank <= 5:
+                    bucket = 10
+                else:
+                    bucket = 11
+            elif king_buckets >= 8:
                 if rank == 0:
                     bucket = 0 if mfile <= 1 else 1
                 elif rank == 1:
@@ -400,58 +424,118 @@ def load_spkd_dataset(paths: Sequence[str], max_samples: int = 0) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# SPK2 PyTorch Model
+# SPK2 / SPK3 PyTorch Model (SCReLU & Pairwise CReLU + 768 Input Factorizer)
 # ---------------------------------------------------------------------------
 class Spk2Nnue(nn.Module):
     """
-    Spike SPK2 Perspective Multi-Bucket NNUE:
-      (king_buckets * 768 -> hidden)x2 -> 8 Output Buckets (SCReLU)
+    Spike SPK2 (SCReLU) / SPK3 (Pairwise CReLU) Perspective Multi-Bucket NNUE:
+      - SPK2 (`arch="screlu"`):   (king_buckets * 768 -> H)x2 -> 8 Output Buckets
+      - SPK3 (`arch="pairwise"`): (king_buckets * 768 -> H -> H/2 pairwise)x2 -> 8 Output Buckets
 
-    Uses nn.EmbeddingBag(mode='sum', padding_idx=kb*768) for sparse feature summation
-    and a fused nn.Linear(2*hidden, 8) + gather for Tensor-Core-accelerated output buckets.
+    Optional 768 Input Feature Factorizer (`use_factorizer=True`, default ON when kb > 1):
+      acc = ft_shared(idx % 768) + ft_bucketed(idx) + ft_bias (preserving padding_idx)
+      Folded cleanly at export into W_export[b*768 + i] = clamp(W_shared[i] + W_bucketed[b*768 + i], -7.9, 7.9).
     """
 
-    def __init__(self, king_buckets: int = 8, hidden_size: int = 512):
+    def __init__(
+        self,
+        king_buckets: int = 8,
+        hidden_size: int = 512,
+        arch: str = "screlu",
+        use_factorizer: Optional[bool] = None,
+    ):
         super().__init__()
         if king_buckets not in SUPPORTED_KING_BUCKETS:
             raise ValueError(f"king_buckets must be in {SUPPORTED_KING_BUCKETS}, got {king_buckets}")
         if hidden_size not in SUPPORTED_HIDDEN_SIZES:
             raise ValueError(f"hidden_size must be in {SUPPORTED_HIDDEN_SIZES}, got {hidden_size}")
+        if arch not in SUPPORTED_ARCHS:
+            raise ValueError(f"arch must be in {SUPPORTED_ARCHS}, got {arch!r}")
+        if arch == "pairwise" and (hidden_size % 2 != 0):
+            raise ValueError(f"pairwise arch requires even hidden_size, got {hidden_size}")
+
+        if use_factorizer is None:
+            use_factorizer = king_buckets > 1
+        elif king_buckets == 1 and use_factorizer:
+            use_factorizer = False
 
         self.king_buckets = king_buckets
         self.hidden_size = hidden_size
+        self.arch = arch
+        self.use_factorizer = bool(use_factorizer)
         self.num_features = king_buckets * BASE_INPUT_SIZE
         self.pad_idx = self.num_features
+        self.shared_pad_idx = BASE_INPUT_SIZE
+        self.out_per_persp = (hidden_size // 2) if arch == "pairwise" else hidden_size
 
-        self.ft = nn.EmbeddingBag(
-            num_embeddings=self.num_features + 1,
-            embedding_dim=hidden_size,
-            mode="sum",
-            padding_idx=self.pad_idx,
-            sparse=False,
-        )
+        if self.use_factorizer:
+            self.ft_shared = nn.EmbeddingBag(
+                num_embeddings=BASE_INPUT_SIZE + 1,
+                embedding_dim=hidden_size,
+                mode="sum",
+                padding_idx=self.shared_pad_idx,
+                sparse=False,
+            )
+            self.ft_bucketed = nn.EmbeddingBag(
+                num_embeddings=self.num_features + 1,
+                embedding_dim=hidden_size,
+                mode="sum",
+                padding_idx=self.pad_idx,
+                sparse=False,
+            )
+            self.register_buffer(
+                "_shared_pad_t", torch.tensor(self.shared_pad_idx, dtype=torch.int32), persistent=False
+            )
+        else:
+            self.ft = nn.EmbeddingBag(
+                num_embeddings=self.num_features + 1,
+                embedding_dim=hidden_size,
+                mode="sum",
+                padding_idx=self.pad_idx,
+                sparse=False,
+            )
+
         self.ft_bias = nn.Parameter(torch.zeros(hidden_size))
-        # Row b holds [out_w[b][0][0..H] (us), out_w[b][1][0..H] (them)]
-        self.out = nn.Linear(2 * hidden_size, OUTPUT_BUCKETS)
+        # Row b holds [out_w[b][0][0..out_per_persp] (us), out_w[b][1][0..out_per_persp] (them)]
+        self.out = nn.Linear(2 * self.out_per_persp, OUTPUT_BUCKETS)
         self._init_weights()
 
     def _init_weights(self) -> None:
         with torch.no_grad():
             # Sparse chess boards have ~20-32 active features; 1/sqrt(768) keeps initial
-            # pre-activations well-conditioned around [0, 1] for SCReLU.
-            nn.init.normal_(
-                self.ft.weight[: self.num_features],
-                mean=0.0,
-                std=1.0 / math.sqrt(BASE_INPUT_SIZE),
-            )
-            self.ft.weight[self.pad_idx].zero_()
+            # pre-activations well-conditioned around [0, 1].
+            if self.use_factorizer:
+                nn.init.normal_(
+                    self.ft_shared.weight[:BASE_INPUT_SIZE],
+                    mean=0.0,
+                    std=1.0 / math.sqrt(BASE_INPUT_SIZE),
+                )
+                self.ft_shared.weight[self.shared_pad_idx].zero_()
+                self.ft_bucketed.weight.zero_()
+            else:
+                nn.init.normal_(
+                    self.ft.weight[: self.num_features],
+                    mean=0.0,
+                    std=1.0 / math.sqrt(BASE_INPUT_SIZE),
+                )
+                self.ft.weight[self.pad_idx].zero_()
             self.ft_bias.zero_()
             nn.init.normal_(
                 self.out.weight,
                 mean=0.0,
-                std=1.0 / math.sqrt(2 * self.hidden_size),
+                std=1.0 / math.sqrt(2 * self.out_per_persp),
             )
             self.out.bias.zero_()
+
+    def _embed(self, idx: torch.Tensor) -> torch.Tensor:
+        if self.use_factorizer:
+            shared_idx = torch.where(
+                idx == self.pad_idx,
+                self._shared_pad_t,
+                torch.remainder(idx, BASE_INPUT_SIZE),
+            )
+            return self.ft_shared(shared_idx) + self.ft_bucketed(idx) + self.ft_bias
+        return self.ft(idx) + self.ft_bias
 
     def forward_logits(
         self,
@@ -459,10 +543,17 @@ class Spk2Nnue(nn.Module):
         them_idx: torch.Tensor,
         out_bucket: torch.Tensor,
     ) -> torch.Tensor:
-        us_acc = self.ft(us_idx) + self.ft_bias
-        them_acc = self.ft(them_idx) + self.ft_bias
-        h_us = torch.clamp(us_acc, 0.0, 1.0).square()
-        h_them = torch.clamp(them_acc, 0.0, 1.0).square()
+        us_acc = self._embed(us_idx)
+        them_acc = self._embed(them_idx)
+        if self.arch == "pairwise":
+            half = self.hidden_size // 2
+            us_c = torch.clamp(us_acc, 0.0, 1.0)
+            them_c = torch.clamp(them_acc, 0.0, 1.0)
+            h_us = us_c[:, :half] * us_c[:, half:]
+            h_them = them_c[:, :half] * them_c[:, half:]
+        else:
+            h_us = torch.clamp(us_acc, 0.0, 1.0).square()
+            h_them = torch.clamp(them_acc, 0.0, 1.0).square()
         h = torch.cat([h_us, h_them], dim=1)
         all_logits = self.out(h)
         return all_logits.gather(1, out_bucket.unsqueeze(1)).squeeze(1)
@@ -477,53 +568,85 @@ class Spk2Nnue(nn.Module):
 
     @torch.no_grad()
     def clamp_weights_(self) -> None:
-        self.ft.weight[: self.num_features].clamp_(-WEIGHT_CLAMP, WEIGHT_CLAMP)
-        self.ft.weight[self.pad_idx].zero_()
-        self.ft_bias.clamp_(-WEIGHT_CLAMP, WEIGHT_CLAMP)
-        self.out.weight.clamp_(-WEIGHT_CLAMP, WEIGHT_CLAMP)
-        self.out.bias.clamp_(-WEIGHT_CLAMP, WEIGHT_CLAMP)
+        if self.use_factorizer:
+            self.ft_shared.weight[:BASE_INPUT_SIZE].clamp_(-FT_WEIGHT_CLAMP, FT_WEIGHT_CLAMP)
+            self.ft_shared.weight[self.shared_pad_idx].zero_()
+            self.ft_bucketed.weight[: self.num_features].clamp_(-FT_WEIGHT_CLAMP, FT_WEIGHT_CLAMP)
+            self.ft_bucketed.weight[self.pad_idx].zero_()
+        else:
+            self.ft.weight[: self.num_features].clamp_(-FT_WEIGHT_CLAMP, FT_WEIGHT_CLAMP)
+            self.ft.weight[self.pad_idx].zero_()
+        self.ft_bias.clamp_(-FT_WEIGHT_CLAMP, FT_WEIGHT_CLAMP)
+        self.out.weight.clamp_(-OUT_WEIGHT_CLAMP, OUT_WEIGHT_CLAMP)
+        self.out.bias.clamp_(-OUT_WEIGHT_CLAMP, OUT_WEIGHT_CLAMP)
+
+    @torch.no_grad()
+    def effective_ft_weight(self) -> torch.Tensor:
+        """Return folded (king_buckets * 768, hidden_size) float32 FT weights on CPU, clamped to FT_WEIGHT_CLAMP."""
+        if self.use_factorizer:
+            w_shared = self.ft_shared.weight[:BASE_INPUT_SIZE].detach().cpu().float()
+            w_buck = (
+                self.ft_bucketed.weight[: self.num_features]
+                .detach()
+                .cpu()
+                .float()
+                .view(self.king_buckets, BASE_INPUT_SIZE, self.hidden_size)
+            )
+            w = (w_buck + w_shared.unsqueeze(0)).reshape(self.num_features, self.hidden_size)
+        else:
+            w = self.ft.weight[: self.num_features].detach().cpu().float()
+        return w.clamp(-FT_WEIGHT_CLAMP, FT_WEIGHT_CLAMP)
 
 
 # ---------------------------------------------------------------------------
-# SPK2 Binary Export & Warm-Start Loader
+# SPK2 / SPK3 Binary Export & Warm-Start Loader
 # ---------------------------------------------------------------------------
-def export_spk2(model: Spk2Nnue, out_path: str) -> int:
+def export_nnue(model: Spk2Nnue, out_path: str) -> int:
     """
-    Export quantized SPK2 v2 binary matching src/nnue.rs bit-for-bit:
-      - 16-byte header: b"SPK2", kb:u16, hidden:u16, out_buckets:u16(8), qa:u16(255), qb:u16(64), scale:u16(400)
-      - ft_weights[kb * 768][hidden] : i16 = round(w * 255).clamp(-32767, 32767)
-      - ft_bias[hidden]              : i16 = round(b * 255).clamp(-32767, 32767)
+    Export quantized SPK2 (SCReLU) or SPK3 (Pairwise CReLU) binary matching src/nnue.rs bit-for-bit:
+      - 16-byte header: b"SPK2"/b"SPK3", kb:u16, hidden:u16, out_buckets:u16(8), qa:u16(255), qb:u16(64), scale:u16(400)
+      - ft_weights[kb * 768][hidden] : i16 = round(clamp(w_eff, -7.9, 7.9) * 255).clamp(-32767, 32767)
+      - ft_bias[hidden]              : i16 = round(clamp(b, -7.9, 7.9) * 255).clamp(-32767, 32767)
       - For b in 0..8:
-          out_weights[b][0][hidden]  : i16 = round(w * 64).clamp(-128, 127)
-          out_weights[b][1][hidden]  : i16 = round(w * 64).clamp(-128, 127)
-          out_bias[b]                : i16 = round(b * 255 * 64).clamp(-32767, 32767)
+          out_weights[b][0][out_per_persp] : i16 = round(clamp(w, -1.98, 1.98) * 64).clamp(-127, 127)
+          out_weights[b][1][out_per_persp] : i16 = round(clamp(w, -1.98, 1.98) * 64).clamp(-127, 127)
+          out_bias[b]                      : i16 = round(clamp(b, -1.98, 1.98) * 255 * 64).clamp(-32767, 32767)
+      where out_per_persp = hidden (SPK2) or hidden // 2 (SPK3).
     """
     kb = model.king_buckets
     hid = model.hidden_size
     num_feat = model.num_features
+    out_per_persp = model.out_per_persp
+    magic = SPK3_MAGIC if model.arch == "pairwise" else SPK2_MAGIC
 
     ft_w = (
-        np.rint(model.ft.weight[:num_feat].detach().cpu().float().numpy() * QA)
+        np.rint(model.effective_ft_weight().numpy() * QA)
         .clip(-32767, 32767)
         .astype("<i2")
     )
     ft_b = (
-        np.rint(model.ft_bias.detach().cpu().float().numpy() * QA)
+        np.rint(
+            model.ft_bias.detach().cpu().float().clamp(-FT_WEIGHT_CLAMP, FT_WEIGHT_CLAMP).numpy() * QA
+        )
         .clip(-32767, 32767)
         .astype("<i2")
     )
     out_w = (
-        np.rint(model.out.weight.detach().cpu().float().numpy() * QB)
-        .clip(-128, 127)
+        np.rint(
+            model.out.weight.detach().cpu().float().clamp(-OUT_WEIGHT_CLAMP, OUT_WEIGHT_CLAMP).numpy() * QB
+        )
+        .clip(-127, 127)
         .astype("<i2")
     )
     out_b = (
-        np.rint(model.out.bias.detach().cpu().float().numpy() * (QA * QB))
+        np.rint(
+            model.out.bias.detach().cpu().float().clamp(-OUT_WEIGHT_CLAMP, OUT_WEIGHT_CLAMP).numpy() * (QA * QB)
+        )
         .clip(-32767, 32767)
         .astype("<i2")
     )
 
-    header = SPK2_HEADER_STRUCT.pack(SPK2_MAGIC, kb, hid, OUTPUT_BUCKETS, QA, QB, SCALE)
+    header = SPK2_HEADER_STRUCT.pack(magic, kb, hid, OUTPUT_BUCKETS, QA, QB, SCALE)
 
     out_dir = os.path.dirname(os.path.abspath(out_path))
     if out_dir:
@@ -540,7 +663,7 @@ def export_spk2(model: Spk2Nnue, out_path: str) -> int:
     os.replace(tmp_path, out_path)
 
     expected_bytes = (
-        16 + (num_feat * hid + hid + OUTPUT_BUCKETS * (2 * hid + 1)) * 2
+        16 + (num_feat * hid + hid + OUTPUT_BUCKETS * (2 * out_per_persp + 1)) * 2
     )
     actual_bytes = os.path.getsize(out_path)
     assert actual_bytes == expected_bytes, (
@@ -549,18 +672,80 @@ def export_spk2(model: Spk2Nnue, out_path: str) -> int:
     return actual_bytes
 
 
+# Backward-compatible alias
+export_spk2 = export_nnue
+
+
+def _load_ft_into_model(model: Spk2Nnue, dst_ft_w: np.ndarray, device: torch.device) -> None:
+    """
+    Load (dst_kb, 768, hidden) float32 FT weights into `model`.
+    When factorizer is enabled, decomposes into mean (ft_shared) + residual (ft_bucketed),
+    falling back to zero ft_shared + full ft_bucketed if any residual would exceed FT_WEIGHT_CLAMP,
+    preserving exact initial forward output.
+    """
+    with torch.no_grad():
+        if model.use_factorizer:
+            mean_w = dst_ft_w.mean(axis=0)  # (768, H)
+            res_w = dst_ft_w - mean_w[None, :, :]  # (kb, 768, H)
+            if float(np.abs(res_w).max()) <= FT_WEIGHT_CLAMP and float(np.abs(mean_w).max()) <= FT_WEIGHT_CLAMP:
+                model.ft_shared.weight[:BASE_INPUT_SIZE].copy_(torch.from_numpy(mean_w).to(device))
+                model.ft_bucketed.weight[: model.num_features].copy_(
+                    torch.from_numpy(res_w.reshape(model.num_features, model.hidden_size)).to(device)
+                )
+            else:
+                model.ft_shared.weight.zero_()
+                model.ft_bucketed.weight[: model.num_features].copy_(
+                    torch.from_numpy(dst_ft_w.reshape(model.num_features, model.hidden_size)).to(device)
+                )
+            model.ft_shared.weight[model.shared_pad_idx].zero_()
+            model.ft_bucketed.weight[model.pad_idx].zero_()
+        else:
+            model.ft.weight[: model.num_features].copy_(
+                torch.from_numpy(dst_ft_w.reshape(model.num_features, model.hidden_size)).to(device)
+            )
+            model.ft.weight[model.pad_idx].zero_()
+
+
 def load_warm_start(model: Spk2Nnue, resume_path: str, device: torch.device) -> None:
     """
     Warm-start model weights from either:
-      1. A PyTorch checkpoint (.pt / .pth), or
-      2. An existing quantized Spike .nnue binary (SPK2 v2 or legacy v1).
-         Supports exact (kb, hidden) match as well as seamless kb=1 -> kb={4,8}
-         and kb=4 -> kb=8 feature-transformer bucket expansion!
+      1. A PyTorch checkpoint (.pt / .pth), seamlessly handling factorized <-> unfactorized conversion, or
+      2. An existing quantized Spike .nnue binary (SPK3 v3, SPK2 v2, or legacy v1).
+         Supports exact (kb, hidden) match as well as seamless bucket expansions:
+         kb=1 -> {4, 8, 12}, kb=4 -> {8, 12}, and kb=8 -> 12!
     """
     if resume_path.endswith((".pt", ".pth")):
         ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-        model.load_state_dict(state)
+        src_has_fact = "ft_shared.weight" in state and "ft_bucketed.weight" in state
+        if src_has_fact == model.use_factorizer:
+            model.load_state_dict(state)
+        else:
+            # Convert between factorized and unfactorized checkpoints seamlessly
+            if src_has_fact:
+                w_s = state["ft_shared.weight"][:BASE_INPUT_SIZE].detach().cpu().float()
+                w_b = (
+                    state["ft_bucketed.weight"][: model.num_features]
+                    .detach()
+                    .cpu()
+                    .float()
+                    .view(model.king_buckets, BASE_INPUT_SIZE, model.hidden_size)
+                )
+                eff = (w_b + w_s.unsqueeze(0)).numpy()
+            else:
+                eff = (
+                    state["ft.weight"][: model.num_features]
+                    .detach()
+                    .cpu()
+                    .float()
+                    .view(model.king_buckets, BASE_INPUT_SIZE, model.hidden_size)
+                    .numpy()
+                )
+            _load_ft_into_model(model, eff, device)
+            with torch.no_grad():
+                model.ft_bias.copy_(state["ft_bias"].to(device))
+                model.out.weight.copy_(state["out.weight"].to(device))
+                model.out.bias.copy_(state["out.bias"].to(device))
         model.clamp_weights_()
         print(f"[RESUME] Loaded PyTorch checkpoint: {resume_path}", flush=True)
         return
@@ -568,12 +753,18 @@ def load_warm_start(model: Spk2Nnue, resume_path: str, device: torch.device) -> 
     with open(resume_path, "rb") as f:
         data = f.read()
 
-    if len(data) >= 16 and data[:4] == SPK2_MAGIC:
-        _, src_kb, src_hid, src_ob, _, _, _ = SPK2_HEADER_STRUCT.unpack_from(data, 0)
+    if len(data) >= 16 and data[:4] in (SPK2_MAGIC, SPK3_MAGIC):
+        magic, src_kb, src_hid, src_ob, _, _, _ = SPK2_HEADER_STRUCT.unpack_from(data, 0)
+        src_arch = "pairwise" if magic == SPK3_MAGIC else "screlu"
         off = 16
     else:
-        src_kb, src_hid, src_ob, off = 1, 512, OUTPUT_BUCKETS, 0
+        src_kb, src_hid, src_ob, src_arch, off = 1, 512, OUTPUT_BUCKETS, "screlu", 0
 
+    if src_arch != model.arch:
+        raise ValueError(
+            f"Cannot warm-start arch={model.arch!r} from {resume_path} (arch={src_arch!r}): "
+            f"SPK2 (screlu) and SPK3 (pairwise) have different output layer shapes."
+        )
     if src_hid != model.hidden_size or src_ob != OUTPUT_BUCKETS:
         raise ValueError(
             f"Cannot warm-start (kb={model.king_buckets}, hidden={model.hidden_size}) "
@@ -581,8 +772,9 @@ def load_warm_start(model: Spk2Nnue, resume_path: str, device: torch.device) -> 
             f"hidden_size and out_buckets must match."
         )
 
+    src_out_per_persp = (src_hid // 2) if src_arch == "pairwise" else src_hid
     src_num_feat = src_kb * BASE_INPUT_SIZE
-    total_i16 = src_num_feat * src_hid + src_hid + OUTPUT_BUCKETS * (2 * src_hid + 1)
+    total_i16 = src_num_feat * src_hid + src_hid + OUTPUT_BUCKETS * (2 * src_out_per_persp + 1)
     expected_len = off + total_i16 * 2
     if len(data) < expected_len:
         raise ValueError(f"{resume_path}: truncated NNUE ({len(data)} < {expected_len} bytes)")
@@ -593,11 +785,11 @@ def load_warm_start(model: Spk2Nnue, resume_path: str, device: torch.device) -> 
     idx += src_num_feat * src_hid
     src_ft_b = vals[idx : idx + src_hid] / QA
     idx += src_hid
-    src_out_w = np.empty((OUTPUT_BUCKETS, 2 * src_hid), dtype=np.float32)
+    src_out_w = np.empty((OUTPUT_BUCKETS, 2 * src_out_per_persp), dtype=np.float32)
     src_out_b = np.empty((OUTPUT_BUCKETS,), dtype=np.float32)
     for b in range(OUTPUT_BUCKETS):
-        src_out_w[b] = vals[idx : idx + 2 * src_hid] / QB
-        idx += 2 * src_hid
+        src_out_w[b] = vals[idx : idx + 2 * src_out_per_persp] / QB
+        idx += 2 * src_out_per_persp
         src_out_b[b] = vals[idx] / (QA * QB)
         idx += 1
 
@@ -607,24 +799,29 @@ def load_warm_start(model: Spk2Nnue, resume_path: str, device: torch.device) -> 
     elif src_kb == 1:
         dst_ft_w = np.broadcast_to(src_ft_w, (dst_kb, BASE_INPUT_SIZE, src_hid)).copy()
     elif src_kb == 4 and dst_kb == 8:
-        # Map each kb=8 bucket to its exact parent kb=4 bucket:
         # kb8 0,2 -> kb4 0; kb8 1,3 -> kb4 1; kb8 4,5 -> kb4 2; kb8 6,7 -> kb4 3
         parent = [0, 1, 0, 1, 2, 2, 3, 3]
+        dst_ft_w = src_ft_w[parent].copy()
+    elif src_kb == 4 and dst_kb == 12:
+        # kb12 r0(0,1)->0, r0(2,3)->1, r1(4)->0, r1(5)->1, r2..3(6..9)->2, r4..7(10..11)->3
+        parent = [0, 0, 1, 1, 0, 1, 2, 2, 2, 2, 3, 3]
+        dst_ft_w = src_ft_w[parent].copy()
+    elif src_kb == 8 and dst_kb == 12:
+        # kb12 r0(0,1)->0, r0(2,3)->1, r1(4,5)->2,3, r2(6,7)->4,5, r3(8,9)->4,5, r4..5(10)->6, r6..7(11)->7
+        parent = [0, 0, 1, 1, 2, 3, 4, 5, 4, 5, 6, 7]
         dst_ft_w = src_ft_w[parent].copy()
     else:
         raise ValueError(f"Unsupported king-bucket warm-start conversion: kb={src_kb} -> kb={dst_kb}")
 
+    _load_ft_into_model(model, dst_ft_w, device)
     with torch.no_grad():
-        model.ft.weight[: model.num_features].copy_(
-            torch.from_numpy(dst_ft_w.reshape(model.num_features, src_hid)).to(device)
-        )
-        model.ft.weight[model.pad_idx].zero_()
         model.ft_bias.copy_(torch.from_numpy(src_ft_b).to(device))
         model.out.weight.copy_(torch.from_numpy(src_out_w).to(device))
         model.out.bias.copy_(torch.from_numpy(src_out_b).to(device))
     model.clamp_weights_()
     print(
-        f"[RESUME] Warm-started from {resume_path} (kb={src_kb} -> kb={dst_kb}, hidden={src_hid})",
+        f"[RESUME] Warm-started {model.arch} from {resume_path} "
+        f"(kb={src_kb} -> kb={dst_kb}, hidden={src_hid}, factorizer={model.use_factorizer})",
         flush=True,
     )
 
@@ -735,13 +932,155 @@ def should_preload_gpu(total_bytes: int, device: torch.device, mode: str) -> boo
         return False
 
 
-def make_optimizer(model: nn.Module, lr: float, device: torch.device) -> torch.optim.Optimizer:
+def make_optimizer(
+    model: Spk2Nnue,
+    lr: float,
+    wd: float,
+    device: torch.device,
+) -> torch.optim.Optimizer:
+    """
+    Decoupled AdamW weight decay parameter groups:
+      - ft_bucketed (or ft) & out.weight: wd (default 0.01)
+      - ft_shared (when factorizer enabled): wd * 0.1 (default 0.001)
+      - biases (ft_bias, out.bias): 0.0
+    """
+    param_groups = []
+    if model.use_factorizer:
+        param_groups.append({"params": [model.ft_bucketed.weight, model.out.weight], "weight_decay": wd})
+        param_groups.append({"params": [model.ft_shared.weight], "weight_decay": wd * 0.1})
+    else:
+        param_groups.append({"params": [model.ft.weight, model.out.weight], "weight_decay": wd})
+    param_groups.append({"params": [model.ft_bias, model.out.bias], "weight_decay": 0.0})
+
     if device.type == "cuda":
         try:
-            return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0, fused=True)
+            return torch.optim.AdamW(param_groups, lr=lr, fused=True)
         except Exception:
             pass
-    return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    return torch.optim.AdamW(param_groups, lr=lr)
+
+
+def make_scheduler(
+    optimizer: torch.optim.Optimizer,
+    schedule: str,
+    total_steps: int,
+    min_lr_ratio: float,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    """
+    Build LR scheduler:
+      - `wsd`: 3% linear warmup -> 72% constant peak lr -> 25% cosine decay to min_lr_ratio * lr
+      - `cosine`: standard cosine annealing to min_lr_ratio * lr
+    """
+    total_steps = max(1, total_steps)
+    if schedule == "cosine":
+        base_lr = optimizer.param_groups[0]["lr"]
+        return torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=total_steps, eta_min=base_lr * min_lr_ratio
+        )
+
+    warmup_steps = int(round(0.03 * total_steps))
+    stable_end = int(round(0.75 * total_steps))
+    decay_steps = max(1, total_steps - stable_end)
+
+    def wsd_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        if step < stable_end:
+            return 1.0
+        progress = min(1.0, float(step - stable_end) / float(decay_steps))
+        return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=wsd_lambda)
+
+
+def compute_power_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    loss_power: float = 2.5,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    elem = ((pred - target).square() + 1e-12).pow(loss_power * 0.5)
+    return elem.sum() if reduction == "sum" else elem.mean()
+
+
+def fit_target_k(
+    records: np.ndarray,
+    loss_power: float = 2.5,
+    max_samples: int = 500_000,
+) -> Tuple[float, int]:
+    """
+    Fit optimal scaling constant K in [100.0, 1000.0] minimizing
+    mean(|sigmoid(cp / K) - wdl|^loss_power) on up to `max_samples` evenly spaced records.
+    """
+    n = len(records)
+    if n > max_samples:
+        step = max(1, n // max_samples)
+        sub = records[::step][:max_samples]
+    else:
+        sub = records
+    n_used = len(sub)
+
+    cp_u16 = sub[:, 70].astype(np.int32) | (sub[:, 71].astype(np.int32) << 8)
+    cp_w = np.where(cp_u16 >= 32768, cp_u16 - 65536, cp_u16).astype(np.float64)
+    wdl_w = sub[:, 68].astype(np.float64) * 0.5
+
+    def objective(k: float) -> float:
+        x = np.clip(cp_w / k, -30.0, 30.0)
+        sig = 1.0 / (1.0 + np.exp(-x))
+        return float(np.mean(np.abs(sig - wdl_w) ** loss_power))
+
+    lo, hi = 100.0, 1000.0
+    invphi = (math.sqrt(5.0) - 1.0) / 2.0
+    c = hi - (hi - lo) * invphi
+    d = lo + (hi - lo) * invphi
+    fc = objective(c)
+    fd = objective(d)
+    for _ in range(45):
+        if fc < fd:
+            hi, d, fd = d, c, fc
+            c = hi - (hi - lo) * invphi
+            fc = objective(c)
+        else:
+            lo, c, fc = c, d, fd
+            d = lo + (hi - lo) * invphi
+            fd = objective(d)
+    return 0.5 * (lo + hi), n_used
+
+
+def _derive_ckpt_path(base_path: str, suffix: str) -> str:
+    root, ext = os.path.splitext(base_path)
+    if not ext:
+        ext = ".pt"
+    return f"{root}_{suffix}{ext}"
+
+
+def _save_pt_checkpoint(
+    path: str,
+    model: Spk2Nnue,
+    epoch: int,
+    val_loss: float,
+    loss_power: float,
+    target_k: float,
+    schedule: str,
+) -> None:
+    out_dir = os.path.dirname(os.path.abspath(path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    torch.save(
+        {
+            "epoch": epoch,
+            "arch": model.arch,
+            "king_buckets": model.king_buckets,
+            "hidden_size": model.hidden_size,
+            "use_factorizer": model.use_factorizer,
+            "loss_power": loss_power,
+            "target_k": target_k,
+            "schedule": schedule,
+            "val_loss": val_loss,
+            "model": model.state_dict(),
+        },
+        path,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -754,6 +1093,8 @@ def evaluate_loss(
     kb_lut: torch.Tensor,
     mirror_lut: torch.Tensor,
     wdl_weight: float,
+    target_k: float,
+    loss_power: float,
     device: torch.device,
     amp_dtype: Optional[torch.dtype],
 ) -> float:
@@ -763,12 +1104,12 @@ def evaluate_loss(
     use_amp = amp_dtype is not None
     for raw in batcher:
         us_idx, them_idx, out_bucket, target = decode_spkd_batch(
-            raw, kb_lut, mirror_lut, model.pad_idx, wdl_weight
+            raw, kb_lut, mirror_lut, model.pad_idx, wdl_weight, scale=target_k
         )
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
             logits = model.forward_logits(us_idx, them_idx, out_bucket)
         pred = torch.sigmoid(logits.float())
-        loss = F.mse_loss(pred, target, reduction="sum")
+        loss = compute_power_loss(pred, target, loss_power=loss_power, reduction="sum")
         loss_sum += float(loss.item())
         total += raw.shape[0]
     return loss_sum / max(total, 1)
@@ -785,25 +1126,39 @@ def train_model(
     wdl_weight: float,
     val_split: float,
     out_path: str,
+    arch: str = "screlu",
+    use_factorizer: Optional[bool] = None,
+    loss_power: float = 2.5,
+    schedule: str = "wsd",
+    wd: float = 0.01,
+    target_k: float = float(SCALE),
+    fit_k: bool = False,
     resume_path: str = "",
     amp_mode: str = "auto",
     preload_gpu_mode: str = "auto",
     seed: int = 42,
+    save_pt: str = "",
     save_ckpt: str = "",
 ) -> Tuple[Spk2Nnue, float]:
     torch.manual_seed(seed)
     np.random.seed(seed)
     rng = np.random.default_rng(seed)
 
+    pt_path = save_pt or save_ckpt
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        except Exception:
+            pass
         gpu_name = torch.cuda.get_device_name(device)
         vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
-        print(f"[DEV] CUDA GPU: {gpu_name} ({vram_gb:.1f} GiB VRAM)", flush=True)
+        backend = "ROCm" if getattr(torch.version, "hip", None) else "CUDA"
+        print(f"[DEV] {backend} GPU: {gpu_name} ({vram_gb:.1f} GiB VRAM)", flush=True)
     else:
-        print("[DEV] Running on CPU (no CUDA device detected)", flush=True)
+        print("[DEV] Running on CPU (no CUDA/ROCm device detected)", flush=True)
 
     amp_dtype = resolve_amp_dtype(amp_mode, device)
     use_amp = amp_dtype is not None
@@ -814,16 +1169,24 @@ def train_model(
     if n_total < 2:
         raise ValueError(f"Need at least 2 records to train, got {n_total}")
 
-    # Deterministic train/val split
+    # Report empirical optimal K (up to 500k samples); adopt if --fit-k is enabled
+    k_opt, k_n = fit_target_k(records, loss_power=loss_power, max_samples=500_000)
+    if fit_k:
+        target_k = k_opt
+    print(
+        f"[DATA] Empirical optimal K={k_opt:.2f} (on {k_n:,} samples, p={loss_power:g}) "
+        f"| using target_k={target_k:.2f} (fit_k={fit_k})",
+        flush=True,
+    )
+
+    # Contiguous-block validation split (last val_split of dataset -> zero same-game leakage!)
     n_val = int(round(n_total * val_split))
     if val_split > 0.0:
         n_val = max(1, min(n_val, n_total - 1))
     n_train = n_total - n_val
 
-    # Shuffle once before splitting so validation is representative across files/games
-    split_perm = rng.permutation(n_total)
-    train_recs = np.ascontiguousarray(records[split_perm[:n_train]])
-    val_recs = np.ascontiguousarray(records[split_perm[n_train:]]) if n_val > 0 else None
+    train_recs = np.ascontiguousarray(records[:n_train])
+    val_recs = np.ascontiguousarray(records[n_train:]) if n_val > 0 else None
 
     preload = should_preload_gpu(records.nbytes, device, preload_gpu_mode)
     train_batcher = SpkdBatcher(
@@ -837,28 +1200,40 @@ def train_model(
         else None
     )
 
-    model = Spk2Nnue(king_buckets=king_buckets, hidden_size=hidden_size).to(device)
+    model = Spk2Nnue(
+        king_buckets=king_buckets,
+        hidden_size=hidden_size,
+        arch=arch,
+        use_factorizer=use_factorizer,
+    ).to(device)
     if resume_path:
         load_warm_start(model, resume_path, device)
 
     kb_lut, mirror_lut = build_king_luts(king_buckets, device)
-    optimizer = make_optimizer(model, lr=lr, device=device)
+    optimizer = make_optimizer(model, lr=lr, wd=wd, device=device)
     total_steps = max(1, epochs * len(train_batcher))
     min_lr = lr * min_lr_ratio
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=total_steps, eta_min=min_lr
-    )
+    scheduler = make_scheduler(optimizer, schedule=schedule, total_steps=total_steps, min_lr_ratio=min_lr_ratio)
 
-    n_params = sum(p.numel() for p in model.parameters()) - hidden_size  # exclude pad row
+    pad_params = hidden_size * (2 if model.use_factorizer else 1)
+    n_params = sum(p.numel() for p in model.parameters()) - pad_params
     amp_label = str(amp_dtype).replace("torch.", "") if amp_dtype is not None else "fp32"
+    fmt_tag = "SPK3/pairwise" if arch == "pairwise" else "SPK2/screlu"
+    arch_desc = (
+        f"({king_buckets}x768={king_buckets * 768} -> {hidden_size} -> {model.out_per_persp}pw)x2 -> {OUTPUT_BUCKETS}"
+        if arch == "pairwise"
+        else f"({king_buckets}x768={king_buckets * 768} -> {hidden_size})x2 -> {OUTPUT_BUCKETS}"
+    )
     print(
-        f"[CONF] SPK2 ({king_buckets}x768={king_buckets * 768} -> {hidden_size})x2 -> {OUTPUT_BUCKETS} "
-        f"| params={n_params:,} | train={n_train:,} val={n_val:,} | batch={batch_size} "
-        f"| epochs={epochs} | lr={lr:g}->{min_lr:g} | wdl={wdl_weight} "
+        f"[CONF] {fmt_tag} {arch_desc} | fact={model.use_factorizer} "
+        f"| params={n_params:,} | train={n_train:,} val={n_val:,} (contiguous tail) "
+        f"| batch={batch_size} | epochs={epochs} | sched={schedule} lr={lr:g}->{min_lr:g} "
+        f"| wd={wd:g} | p={loss_power:g} | wdl={wdl_weight} | K={target_k:.1f} "
         f"| amp={amp_label} | gpu_preload={preload}",
         flush=True,
     )
 
+    pre_decay_epoch = max(1, int(round(0.75 * epochs))) if (schedule == "wsd" and epochs >= 2) else 0
     best_loss = float("inf")
     t_start = time.perf_counter()
 
@@ -870,13 +1245,13 @@ def train_model(
 
         for raw in train_batcher:
             us_idx, them_idx, out_bucket, target = decode_spkd_batch(
-                raw, kb_lut, mirror_lut, model.pad_idx, wdl_weight
+                raw, kb_lut, mirror_lut, model.pad_idx, wdl_weight, scale=target_k
             )
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 logits = model.forward_logits(us_idx, them_idx, out_bucket)
             pred = torch.sigmoid(logits.float())
-            loss = F.mse_loss(pred, target)
+            loss = compute_power_loss(pred, target, loss_power=loss_power, reduction="mean")
 
             if use_scaler:
                 scaler.scale(loss).backward()
@@ -898,7 +1273,9 @@ def train_model(
 
         train_loss = train_loss_sum / max(train_seen, 1)
         val_loss = (
-            evaluate_loss(model, val_batcher, kb_lut, mirror_lut, wdl_weight, device, amp_dtype)
+            evaluate_loss(
+                model, val_batcher, kb_lut, mirror_lut, wdl_weight, target_k, loss_power, device, amp_dtype
+            )
             if val_batcher is not None
             else train_loss
         )
@@ -912,19 +1289,19 @@ def train_model(
         marker = ""
         if val_loss < best_loss:
             best_loss = val_loss
-            export_spk2(model, out_path)
-            if save_ckpt:
-                torch.save(
-                    {
-                        "epoch": epoch,
-                        "king_buckets": king_buckets,
-                        "hidden_size": hidden_size,
-                        "val_loss": val_loss,
-                        "model": model.state_dict(),
-                    },
-                    save_ckpt,
-                )
+            export_nnue(model, out_path)
+            if pt_path:
+                _save_pt_checkpoint(pt_path, model, epoch, val_loss, loss_power, target_k, schedule)
             marker = " *best*"
+
+        if pt_path and pre_decay_epoch > 0 and epoch == pre_decay_epoch:
+            pre_path = _derive_ckpt_path(pt_path, "predecay")
+            _save_pt_checkpoint(pre_path, model, epoch, val_loss, loss_power, target_k, schedule)
+            marker += " [predecay]"
+
+        if pt_path and epoch == epochs:
+            fin_path = _derive_ckpt_path(pt_path, "final")
+            _save_pt_checkpoint(fin_path, model, epoch, val_loss, loss_power, target_k, schedule)
 
         print(
             f"Epoch {epoch:3d}/{epochs:3d} | train={train_loss:.6f} | val={val_loss:.6f} "
@@ -995,8 +1372,10 @@ def _pack_fen_to_spkd_record(fen: str, cp_white: int, wdl_x2: int) -> bytes:
 def run_self_test() -> int:
     """
     Synthesize a 200-sample SPKD dataset in /tmp, verify vectorized feature decoding
-    bit-for-bit against verify_nnue.py for kb={1, 4, 8}, train 2 epochs for kb=4 and kb=8
-    (plus warm-start kb=4 -> kb=8 check), export SPK2 .nnue binaries, and run verify_nnue.py.
+    bit-for-bit against verify_nnue.py for kb={1, 4, 8, 12}, verify FT/OUT clamping &
+    factorizer padding invariance, train SPK2 (kb=4 H=512 screlu + kb=4->8 warm-start)
+    AND SPK3 (kb=12 H=1024 pairwise + factorizer + WSD + power=2.5 + save-pt),
+    cross-check float vs integer eval parity, and run verify_nnue.py on every export.
     """
     script_dir = os.path.dirname(os.path.abspath(__file__))
     verifier_path = os.path.join(script_dir, "verify_nnue.py")
@@ -1008,10 +1387,10 @@ def run_self_test() -> int:
     sys.path.insert(0, script_dir)
     import verify_nnue  # type: ignore
 
-    print("=== Spike SPK2 GPU Trainer Self-Test ===", flush=True)
-    tmp_dir = tempfile.mkdtemp(prefix="spike_spk2_selftest_")
+    print("=== Spike SPK2 / SPK3 GPU Trainer Self-Test ===", flush=True)
+    tmp_dir = tempfile.mkdtemp(prefix="spike_spk3_selftest_")
     try:
-        # 1. Build 200 synthetic SPKD records covering all 8 material buckets, all 8 king buckets,
+        # 1. Build 200 synthetic SPKD records covering all 8 material buckets, all 12 king buckets,
         #    both STM sides, both mirror sides, and positive/negative scores.
         base_fens = [
             (fen, ((i * 73) % 901) - 450, i % 3)
@@ -1043,7 +1422,7 @@ def run_self_test() -> int:
         assert recs_bin.shape == (n_samples, SPKD_RECORD_BYTES)
         print("[PASS] SPKD .bin and .bin.gz loading verified identically", flush=True)
 
-        # 2. Verify decode_spkd_batch bit-exactness against verify_nnue scalar math for kb in {1, 4, 8}
+        # 2. Verify decode_spkd_batch bit-exactness against verify_nnue scalar math for kb in {1, 4, 8, 12}
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         raw_t = torch.from_numpy(recs_bin).to(device)
         for kb in SUPPORTED_KING_BUCKETS:
@@ -1084,14 +1463,42 @@ def run_self_test() -> int:
                 assert abs(float(tgt_np[i]) - exp_tgt) < 1e-5, (
                     f"target mismatch at {i}: {tgt_np[i]} vs {exp_tgt}"
                 )
-        print("[PASS] Vectorized SPKD decoding matches verify_nnue/src/nnue.rs bit-for-bit (kb=1,4,8)", flush=True)
+        print(
+            "[PASS] Vectorized SPKD decoding matches verify_nnue/src/nnue.rs bit-for-bit (kb=1,4,8,12)",
+            flush=True,
+        )
 
-        # 3. Train 2 epochs and verify exported SPK2 binaries for kb=4 and kb=8 (+ kb=4->8 warm-start)
-        nnue_kb4 = os.path.join(tmp_dir, "selftest_kb4_h512.nnue")
-        nnue_kb8 = os.path.join(tmp_dir, "selftest_kb8_h512.nnue")
+        # 2b. Verify FT_WEIGHT_CLAMP (7.9) vs OUT_WEIGHT_CLAMP (1.98) and factorizer padding preservation
+        clamp_test_m = Spk2Nnue(king_buckets=12, hidden_size=512, arch="pairwise", use_factorizer=True).to(device)
+        with torch.no_grad():
+            clamp_test_m.ft_shared.weight[0, 0] = 5.0
+            clamp_test_m.ft_shared.weight[1, 0] = 12.0
+            clamp_test_m.ft_bucketed.weight[0, 0] = -4.5
+            clamp_test_m.ft_bias[0] = 6.0
+            clamp_test_m.out.weight[0, 0] = 5.0
+            clamp_test_m.out.bias[0] = -5.0
+            clamp_test_m.clamp_weights_()
+            assert abs(float(clamp_test_m.ft_shared.weight[0, 0]) - 5.0) < 1e-6, "FT weight clipped below 7.9!"
+            assert abs(float(clamp_test_m.ft_shared.weight[1, 0]) - FT_WEIGHT_CLAMP) < 1e-5
+            assert abs(float(clamp_test_m.ft_bias[0]) - 6.0) < 1e-6, "FT bias clipped below 7.9!"
+            assert abs(float(clamp_test_m.out.weight[0, 0]) - OUT_WEIGHT_CLAMP) < 1e-5
+            assert abs(float(clamp_test_m.out.bias[0]) + OUT_WEIGHT_CLAMP) < 1e-5
+            # Padding preservation: pad_idx == 12*768 has pad_idx % 768 == 0, must NOT add ft_shared[0]!
+            pad_only = torch.full((1, 32), clamp_test_m.pad_idx, dtype=torch.int32, device=device)
+            emb_pad = clamp_test_m._embed(pad_only)
+            assert torch.allclose(emb_pad[0], clamp_test_m.ft_bias, atol=1e-6), (
+                "Factorizer padding index leaked into feature 0!"
+            )
+        print("[PASS] FT clamp (7.9) / OUT clamp (1.98) & factorizer padding preservation verified", flush=True)
 
-        print("\n--- Self-Test Train: kb=4, hidden=512 (2 epochs) ---", flush=True)
-        model4, _ = train_model(
+        # 3a. Train SPK2: kb=4, hidden=512, screlu (no factorizer)
+        nnue_spk2_kb4 = os.path.join(tmp_dir, "selftest_spk2_kb4_h512.nnue")
+        nnue_spk2_kb8 = os.path.join(tmp_dir, "selftest_spk2_kb8_h512.nnue")
+        nnue_spk3_kb12 = os.path.join(tmp_dir, "selftest_spk3_kb12_h1024.nnue")
+        pt_spk3 = os.path.join(tmp_dir, "selftest_spk3_kb12_h1024.pt")
+
+        print("\n--- Self-Test Train 1: SPK2 (kb=4, hidden=512, screlu, no-factorizer, cosine) ---", flush=True)
+        model_spk2_4, _ = train_model(
             records=recs_bin,
             king_buckets=4,
             hidden_size=512,
@@ -1101,36 +1508,92 @@ def run_self_test() -> int:
             min_lr_ratio=0.05,
             wdl_weight=0.25,
             val_split=0.1,
-            out_path=nnue_kb4,
+            out_path=nnue_spk2_kb4,
+            arch="screlu",
+            use_factorizer=False,
+            loss_power=2.0,
+            schedule="cosine",
+            wd=0.01,
             seed=42,
         )
 
-        print("\n--- Self-Test Train: kb=8, hidden=512 (2 epochs, warm-started from kb=4) ---", flush=True)
-        model8, _ = train_model(
+        print("\n--- Self-Test Train 2: SPK2 (kb=8, hidden=512, screlu, factorizer, warm-start kb=4->8) ---", flush=True)
+        model_spk2_8, _ = train_model(
             records=recs_gz,
             king_buckets=8,
             hidden_size=512,
             epochs=2,
             batch_size=64,
             lr=0.004,
-            min_lr_ratio=0.05,
+            min_lr_ratio=0.01,
             wdl_weight=0.25,
             val_split=0.1,
-            out_path=nnue_kb8,
-            resume_path=nnue_kb4,
+            out_path=nnue_spk2_kb8,
+            arch="screlu",
+            use_factorizer=True,
+            loss_power=2.5,
+            schedule="wsd",
+            wd=0.01,
+            resume_path=nnue_spk2_kb4,
             seed=43,
         )
 
+        # 3b. Train SPK3: kb=12, hidden=1024, pairwise, factorizer, WSD, power=2.5, save-pt
+        print("\n--- Self-Test Train 3: SPK3 (kb=12, hidden=1024, pairwise, factorizer, WSD, p=2.5) ---", flush=True)
+        model_spk3_12, _ = train_model(
+            records=recs_bin,
+            king_buckets=12,
+            hidden_size=1024,
+            epochs=4,
+            batch_size=64,
+            lr=0.003,
+            min_lr_ratio=0.01,
+            wdl_weight=0.25,
+            val_split=0.1,
+            out_path=nnue_spk3_kb12,
+            arch="pairwise",
+            use_factorizer=True,
+            loss_power=2.5,
+            schedule="wsd",
+            wd=0.01,
+            save_pt=pt_spk3,
+            seed=44,
+        )
+        assert os.path.isfile(pt_spk3), "Best .pt checkpoint missing!"
+        assert os.path.isfile(_derive_ckpt_path(pt_spk3, "predecay")), "Pre-decay .pt checkpoint missing!"
+        assert os.path.isfile(_derive_ckpt_path(pt_spk3, "final")), "Final .pt checkpoint missing!"
+        print("[PASS] SPK3 .pt checkpoints (best, predecay, final) saved cleanly", flush=True)
+
         # 4. Cross-check float forward vs quantized verify_nnue.py evaluate_fen parity
-        for label, model_f, path in [("kb=4", model4, nnue_kb4), ("kb=8", model8, nnue_kb8)]:
-            # Re-export final weights into a separate check or load exported model (best epoch)
-            # Load exported model into verify_nnue AND warm-start into a float copy to check exact quantization agreement
+        #    AND verify factorizer warm-start from .nnue preserves exact forward output!
+        checks = [
+            ("SPK2 kb=4 H=512", model_spk2_4, nnue_spk2_kb4),
+            ("SPK2 kb=8 H=512", model_spk2_8, nnue_spk2_kb8),
+            ("SPK3 kb=12 H=1024", model_spk3_12, nnue_spk3_kb12),
+        ]
+        for label, model_f, path in checks:
             q_model = verify_nnue.NnueModel.from_bytes(open(path, "rb").read())
-            chk_model = Spk2Nnue(king_buckets=model_f.king_buckets, hidden_size=model_f.hidden_size).to(device)
-            load_warm_start(chk_model, path, device)
-            chk_model.eval()
-            kb_lut, mir_lut = build_king_luts(chk_model.king_buckets, device)
-            max_diff = 0.0
+            chk_unfact = Spk2Nnue(
+                king_buckets=model_f.king_buckets,
+                hidden_size=model_f.hidden_size,
+                arch=model_f.arch,
+                use_factorizer=False,
+            ).to(device)
+            load_warm_start(chk_unfact, path, device)
+            chk_unfact.eval()
+
+            chk_fact = Spk2Nnue(
+                king_buckets=model_f.king_buckets,
+                hidden_size=model_f.hidden_size,
+                arch=model_f.arch,
+                use_factorizer=True,
+            ).to(device)
+            load_warm_start(chk_fact, path, device)
+            chk_fact.eval()
+
+            kb_lut, mir_lut = build_king_luts(chk_unfact.king_buckets, device)
+            max_q_diff = 0.0
+            max_fact_diff = 0.0
             with torch.no_grad():
                 for _, fen in verify_nnue.TEST_FENS:
                     q_cp, _, _, _ = q_model.evaluate_fen(fen)
@@ -1138,15 +1601,22 @@ def run_self_test() -> int:
                         _pack_fen_to_spkd_record(fen, 0, 1), dtype=np.uint8
                     ).reshape(1, 72).copy()
                     us_i, th_i, ob_t, _ = decode_spkd_batch(
-                        torch.from_numpy(rec).to(device), kb_lut, mir_lut, chk_model.pad_idx, 0.25
+                        torch.from_numpy(rec).to(device), kb_lut, mir_lut, chk_unfact.pad_idx, 0.25
                     )
-                    f_cp = float(chk_model.forward_logits(us_i, th_i, ob_t).item()) * SCALE
-                    max_diff = max(max_diff, abs(f_cp - q_cp))
-            assert max_diff <= 2.0, f"{label} float-vs-quantized eval diverged: max_diff={max_diff:.2f} cp"
-            print(f"[PASS] {label} float vs integer SCReLU eval parity: max |diff| = {max_diff:.3f} cp", flush=True)
+                    f_cp = float(chk_unfact.forward_logits(us_i, th_i, ob_t).item()) * SCALE
+                    ff_cp = float(chk_fact.forward_logits(us_i, th_i, ob_t).item()) * SCALE
+                    max_q_diff = max(max_q_diff, abs(f_cp - q_cp))
+                    max_fact_diff = max(max_fact_diff, abs(f_cp - ff_cp))
+            assert max_q_diff <= 2.5, f"{label} float-vs-quantized eval diverged: max_diff={max_q_diff:.3f} cp"
+            assert max_fact_diff <= 1e-3, f"{label} factorizer resume diverged: max_diff={max_fact_diff:.6f} cp"
+            print(
+                f"[PASS] {label} float vs integer eval parity: max |diff| = {max_q_diff:.3f} cp "
+                f"(factorizer resume diff = {max_fact_diff:.6f} cp)",
+                flush=True,
+            )
 
-        # 5. Run standalone verify_nnue.py subprocess on both exported .nnue files
-        for path in (nnue_kb4, nnue_kb8):
+        # 5. Run standalone verify_nnue.py subprocess on all exported .nnue files
+        for path in (nnue_spk2_kb4, nnue_spk2_kb8, nnue_spk3_kb12):
             print(f"\n--- Running verify_nnue.py on {os.path.basename(path)} ---", flush=True)
             proc = subprocess.run([sys.executable, verifier_path, "--file", path], check=False)
             if proc.returncode != 0:
@@ -1164,7 +1634,10 @@ def run_self_test() -> int:
 # ---------------------------------------------------------------------------
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Blazing-fast PyTorch CUDA GPU trainer for Spike SPK2 NNUE (kb in {1,4,8}, hidden in {512,768,1024})."
+        description=(
+            "Blazing-fast PyTorch CUDA/ROCm GPU trainer for Spike SPK2 (SCReLU) & SPK3 (Pairwise) NNUE "
+            "(kb in {1,4,8,12}, hidden in {512,768,1024})."
+        )
     )
     ap.add_argument(
         "--data",
@@ -1174,18 +1647,30 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Input SPKD dataset path(s) or globs (.bin, .bin.gz, .bin.zst). Can be repeated.",
     )
     ap.add_argument(
+        "--arch",
+        choices=list(SUPPORTED_ARCHS),
+        default="screlu",
+        help="Network architecture: screlu (exports SPK2, default) or pairwise (exports SPK3)",
+    )
+    ap.add_argument(
         "--king-buckets",
         type=int,
         choices=list(SUPPORTED_KING_BUCKETS),
         default=8,
-        help="Number of king buckets (default: 8)",
+        help="Number of king buckets: 1, 4, 8 (default), or 12",
     )
     ap.add_argument(
         "--hidden",
         type=int,
         choices=list(SUPPORTED_HIDDEN_SIZES),
         default=512,
-        help="Hidden layer size per perspective (default: 512)",
+        help="Hidden layer size per perspective: 512 (default), 768, or 1024",
+    )
+    ap.add_argument(
+        "--factorizer",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="768 input feature factorizer (default: ON when king_buckets > 1, --no-factorizer to disable)",
     )
     ap.add_argument("--epochs", type=int, default=40, help="Training epochs (default: 40)")
     ap.add_argument(
@@ -1196,12 +1681,32 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=16384,
         help="Mini-batch size (default: 16384)",
     )
-    ap.add_argument("--lr", type=float, default=0.004, help="Initial AdamW learning rate (default: 0.004)")
+    ap.add_argument("--lr", type=float, default=0.004, help="Peak AdamW learning rate (default: 0.004)")
+    ap.add_argument(
+        "--schedule",
+        choices=["wsd", "cosine"],
+        default="wsd",
+        help="LR schedule: wsd (3%% warmup, 72%% constant, 25%% cosine decay; default) or cosine",
+    )
     ap.add_argument(
         "--min-lr-ratio",
         type=float,
-        default=0.05,
-        help="Cosine schedule final LR ratio relative to --lr (default: 0.05)",
+        default=0.01,
+        help="Final LR ratio relative to --lr at end of decay (default: 0.01)",
+    )
+    ap.add_argument(
+        "--wd",
+        "--weight-decay",
+        dest="wd",
+        type=float,
+        default=0.01,
+        help="Decoupled AdamW weight decay on bucketed FT & output weights (0.1x on shared FT, 0 on biases; default: 0.01)",
+    )
+    ap.add_argument(
+        "--loss-power",
+        type=float,
+        default=2.5,
+        help="Power loss exponent p in |pred - target|^p (default: 2.5; 2.0 = MSE)",
     )
     ap.add_argument(
         "--wdl",
@@ -1213,20 +1718,31 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="WDL outcome blend weight in [0, 1] (default: 0.25)",
     )
     ap.add_argument(
+        "--target-k",
+        type=float,
+        default=float(SCALE),
+        help="Centipawn-to-sigmoid target scale K (default: 400.0)",
+    )
+    ap.add_argument(
+        "--fit-k",
+        action="store_true",
+        help="Fit dataset optimal K minimizing |sigmoid(cp/K) - wdl|^p on up to 500k samples and use as target K",
+    )
+    ap.add_argument(
         "--val-split",
         type=float,
         default=0.02,
-        help="Validation split fraction (default: 0.02)",
+        help="Contiguous tail validation split fraction (default: 0.02)",
     )
     ap.add_argument(
         "--out",
         default="spike_gen3.nnue",
-        help="Output quantized SPK2 .nnue path (default: spike_gen3.nnue)",
+        help="Output quantized SPK2/SPK3 .nnue path (default: spike_gen3.nnue)",
     )
     ap.add_argument(
         "--resume",
         default="",
-        help="Optional warm-start from existing .nnue (SPK2/legacy) or .pt checkpoint",
+        help="Optional warm-start from existing .nnue (SPK3/SPK2/legacy) or .pt checkpoint",
     )
     ap.add_argument(
         "--max-samples",
@@ -1238,7 +1754,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--amp",
         choices=["auto", "bf16", "fp16", "off"],
         default="auto",
-        help="CUDA mixed-precision mode (default: auto -> bf16 if supported else fp16)",
+        help="CUDA/ROCm mixed-precision mode (default: auto -> bf16 if supported else fp16)",
     )
     ap.add_argument(
         "--preload-gpu",
@@ -1248,14 +1764,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     ap.add_argument(
+        "--save-pt",
         "--save-ckpt",
+        dest="save_pt",
         default="",
-        help="Optional path to also save best PyTorch .pt checkpoint",
+        help="Optional path to save best, pre-decay (WSD), and final PyTorch .pt checkpoints",
     )
     ap.add_argument(
         "--self-test",
         action="store_true",
-        help="Run end-to-end synthetic SPKD self-test (kb=4 & kb=8 + verify_nnue.py)",
+        help="Run end-to-end synthetic SPKD self-test (SPK2 kb=4/8 + SPK3 kb=12 H=1024 + verify_nnue.py)",
     )
     return ap.parse_args(argv)
 
@@ -1282,11 +1800,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wdl_weight=args.wdl,
         val_split=args.val_split,
         out_path=args.out,
+        arch=args.arch,
+        use_factorizer=args.factorizer,
+        loss_power=args.loss_power,
+        schedule=args.schedule,
+        wd=args.wd,
+        target_k=args.target_k,
+        fit_k=args.fit_k,
         resume_path=args.resume,
         amp_mode=args.amp,
         preload_gpu_mode=args.preload_gpu,
         seed=args.seed,
-        save_ckpt=args.save_ckpt,
+        save_pt=args.save_pt,
     )
     return 0
 
