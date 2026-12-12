@@ -157,10 +157,15 @@ impl TranspositionTable {
             } else {
                 old.best_move
             };
+            let stored_eval = if static_eval == i16::MIN as i32 {
+                i16::MIN
+            } else {
+                static_eval.clamp(-30_000, 30_000) as i16
+            };
             let new_data = pack_data(
                 stored_move,
                 score_to_tt(score, ply) as i16,
-                static_eval.clamp(-30_000, 30_000) as i16,
+                stored_eval,
                 d,
                 bound,
                 cur_age,

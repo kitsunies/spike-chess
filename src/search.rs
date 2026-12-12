@@ -1261,16 +1261,21 @@ pub fn search_smp(
             let mut b_clone = board.clone();
             let mut h_limits = limits.clone();
             h_limits.silent = true;
+            h_limits.infinite = true;
+            h_limits.max_depth = (MAX_PLY - 2) as i32;
+            h_limits.soft_time_ms = u128::MAX;
+            h_limits.hard_time_ms = u128::MAX;
+            h_limits.max_nodes = u64::MAX;
             scope.spawn(move || {
                 helper.search(&mut b_clone, tt, h_limits);
             });
         }
 
         let res = main_searcher.search(board, tt, limits);
-        stop_flag.store(true, Ordering::Relaxed);
+        stop_flag.store(true, Ordering::Release);
         res
     });
 
-    stop_flag.store(false, Ordering::Relaxed);
+    stop_flag.store(false, Ordering::Release);
     main_result
 }
