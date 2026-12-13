@@ -10,6 +10,7 @@ Endpoints:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import os
 import signal
@@ -31,7 +32,7 @@ _MAX_BODY_BYTES = 1_048_576  # 1 MiB safety cap
 
 
 class SpikeHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer holding a shared SpikeEngine and thread lock."""
+    """ThreadingHTTPServer holding a primary SpikeEngine or multi-game engine pool."""
 
     allow_reuse_address = True
     daemon_threads = True
@@ -41,6 +42,8 @@ class SpikeHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         engine: SpikeEngine,
         *,
+        engine_factory: Optional[Any] = None,
+        max_games: int = 1,
         default_movetime_ms: int = 200,
         max_movetime_ms: int = 60_000,
         api_token: Optional[str] = None,
@@ -48,11 +51,51 @@ class SpikeHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.engine = engine
         self.engine_lock = threading.Lock()
+        self.engine_factory = engine_factory
+        self.max_games = max(1, int(max_games))
+        self.pool_lock = threading.Lock()
+        self.game_pool: "OrderedDict[str, tuple[SpikeEngine, threading.Lock]]" = OrderedDict()
         self.default_movetime_ms = int(default_movetime_ms)
         self.max_movetime_ms = max(100, min(60_000, int(max_movetime_ms)))
         self.api_token = api_token or None
         self.quiet = quiet
         super().__init__(server_address, SpikeRequestHandler)
+
+    def acquire_engine(self, game_id: Optional[str]) -> tuple[SpikeEngine, threading.Lock]:
+        if not game_id or self.max_games <= 1 or self.engine_factory is None:
+            return self.engine, self.engine_lock
+        with self.pool_lock:
+            slot = self.game_pool.get(game_id)
+            if slot is not None:
+                self.game_pool.move_to_end(game_id)
+                return slot
+            # Evict oldest idle game engine if pool is at capacity.
+            while len(self.game_pool) >= self.max_games:
+                evict_key = None
+                for k, (_eng, lk) in self.game_pool.items():
+                    if not lk.locked():
+                        evict_key = k
+                        break
+                if evict_key is None:
+                    # All slots busy: fall back to oldest slot and wait on its lock.
+                    oldest_key = next(iter(self.game_pool))
+                    self.game_pool.move_to_end(oldest_key)
+                    return self.game_pool[oldest_key]
+                old_eng, _ = self.game_pool.pop(evict_key)
+                old_eng.close()
+            new_slot = (self.engine_factory(), threading.Lock())
+            self.game_pool[game_id] = new_slot
+            return new_slot
+
+    def close_all_engines(self) -> None:
+        with self.pool_lock:
+            for eng, _ in self.game_pool.values():
+                try:
+                    eng.close()
+                except Exception:
+                    pass
+            self.game_pool.clear()
+        self.engine.close()
 
 
 class SpikeRequestHandler(BaseHTTPRequestHandler):
@@ -69,7 +112,7 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
         self.end_headers()
         self.wfile.write(body)
 
@@ -98,7 +141,7 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
         self.send_response(int(HTTPStatus.NO_CONTENT))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -138,8 +181,17 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/newgame":
             try:
-                with self.server.engine_lock:
-                    self.server.engine.new_game()
+                payload = self._read_json_body()
+                game_id = payload.get("game_id")
+                if game_id is not None and not isinstance(game_id, str):
+                    raise ValueError("'game_id' must be a string")
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            try:
+                eng, eng_lock = self.server.acquire_engine(game_id)
+                with eng_lock:
+                    eng.new_game()
             except SpikeEngineError as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
                 return
@@ -155,6 +207,9 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
             fen = payload.get("fen")
             if fen is not None and not isinstance(fen, str):
                 raise ValueError("'fen' must be a string")
+            game_id = payload.get("game_id")
+            if game_id is not None and not isinstance(game_id, str):
+                raise ValueError("'game_id' must be a string")
 
             moves = payload.get("moves")
             if moves is not None and (
@@ -219,14 +274,15 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with self.server.engine_lock:
+            eng, eng_lock = self.server.acquire_engine(game_id)
+            with eng_lock:
                 if new_game:
-                    self.server.engine.new_game()
+                    eng.new_game()
                 if contempt is not None:
-                    self.server.engine.set_option("Contempt", contempt)
+                    eng.set_option("Contempt", contempt)
                 if own_book_req is not None:
-                    self.server.engine.set_option("OwnBook", own_book_req)
-                move = self.server.engine.best_move(
+                    eng.set_option("OwnBook", own_book_req)
+                move = eng.best_move(
                     fen=fen,
                     moves=moves,
                     wtime_ms=wtime_ms,
@@ -260,6 +316,8 @@ def create_server(
     eval_file: Optional[str] = None,
     book_file: Optional[str] = None,
     own_book: Optional[bool] = None,
+    ponder: bool = False,
+    max_games: int = 1,
     default_movetime_ms: int = 200,
     max_movetime_ms: int = 60_000,
     api_token: Optional[str] = None,
@@ -281,14 +339,20 @@ def create_server(
     if own_book is not None:
         options["OwnBook"] = own_book
 
-    engine = SpikeEngine(
-        binary_path=binary_path,
-        hard_timeout=hard_timeout,
-        options=options,
-    )
+    def _make_engine() -> SpikeEngine:
+        return SpikeEngine(
+            binary_path=binary_path,
+            hard_timeout=hard_timeout,
+            options=options,
+            ponder=ponder,
+        )
+
+    engine = _make_engine()
     return SpikeHTTPServer(
         (host, port),
         engine,
+        engine_factory=_make_engine,
+        max_games=max_games,
         default_movetime_ms=default_movetime_ms,
         max_movetime_ms=max_movetime_ms,
         api_token=api_token,
@@ -308,6 +372,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--book-file", default=None, help="Optional external SPKB BookFile path")
     parser.add_argument("--token", default=os.environ.get("SPIKE_API_TOKEN"), help="Optional API token")
     parser.add_argument("--max-movetime", type=int, default=60_000, help="Hard cap on per-request movetime_ms")
+    parser.add_argument(
+        "--ponder",
+        action="store_true",
+        default=os.environ.get("SPIKE_PONDER", "").lower() in ("1", "true", "yes"),
+        help="Warm TT in background on predicted opponent reply between requests",
+    )
+    parser.add_argument(
+        "--max-games",
+        type=int,
+        default=int(os.environ.get("SPIKE_MAX_GAMES", "1")),
+        help="Max concurrent isolated engine instances keyed by game_id (default: 1)",
+    )
     book_grp = parser.add_mutually_exclusive_group()
     book_grp.add_argument("--own-book", action="store_true", help="Enable Spike built-in opening book")
     book_grp.add_argument("--no-own-book", action="store_true", help="Disable Spike built-in opening book")
@@ -336,6 +412,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         eval_file=args.eval_file,
         book_file=args.book_file,
         own_book=True if args.own_book else (False if args.no_own_book else None),
+        ponder=args.ponder,
+        max_games=args.max_games,
         default_movetime_ms=args.default_movetime,
         max_movetime_ms=args.max_movetime,
         api_token=args.token,
@@ -360,7 +438,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         pass
     finally:
         server.server_close()
-        server.engine.close()
+        server.close_all_engines()
     return 0
 
 

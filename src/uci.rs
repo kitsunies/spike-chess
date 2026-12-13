@@ -170,10 +170,12 @@ fn finish_search(
     engine: &mut Option<EngineState>,
     last_after_ours: &mut Option<Board>,
     stop_flag: &Arc<AtomicBool>,
+    ponder_flag: &Arc<AtomicBool>,
     send_stop: bool,
 ) {
     if let Some(handle) = active.take() {
         if send_stop {
+            ponder_flag.store(false, Ordering::Release);
             stop_flag.store(true, Ordering::Release);
         }
         if let Ok((st, after_board)) = handle.join() {
@@ -182,6 +184,7 @@ fn finish_search(
                 *last_after_ours = after_board;
             }
         }
+        ponder_flag.store(false, Ordering::Release);
         stop_flag.store(false, Ordering::Release);
     }
 }
@@ -204,6 +207,7 @@ pub fn uci_loop() {
     let mut threads = 1usize;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let ponder_flag = Arc::new(AtomicBool::new(false));
     let mut initial_searcher = Searcher::new(contempt);
     initial_searcher.set_external_stop(stop_flag.clone());
     let mut engine: Option<EngineState> = Some(EngineState {
@@ -248,6 +252,7 @@ pub fn uci_loop() {
                 println!("option name Contempt type spin default 15 min -100 max 100");
                 println!("option name Move Overhead type spin default 25 min 0 max 2000");
                 println!("option name OwnBook type check default true");
+                println!("option name Ponder type check default true");
                 println!("option name BookFile type string default <empty>");
                 #[cfg(feature = "nnue")]
                 {
@@ -269,10 +274,14 @@ pub fn uci_loop() {
                 let _ = stdout.flush();
             }
             "stop" => {
+                ponder_flag.store(false, Ordering::Release);
                 stop_flag.store(true, Ordering::Release);
             }
+            "ponderhit" => {
+                ponder_flag.store(false, Ordering::Release);
+            }
             "ucinewgame" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 if let Some(st) = engine.as_mut() {
                     st.tt.clear();
                     st.searcher.clear_heuristics();
@@ -287,7 +296,7 @@ pub fn uci_loop() {
                 game_seed = game_seed.wrapping_add(1);
             }
             "setoption" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 if let Some(name_pos) = tokens.iter().position(|&t| t == "name") {
                     let val_pos = tokens.iter().position(|&t| t == "value");
                     let name = match val_pos {
@@ -354,7 +363,7 @@ pub fn uci_loop() {
                 }
             }
             "position" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 move_history_uci.clear();
                 let mut idx = 1;
                 let mut parsed_ok = false;
@@ -427,7 +436,7 @@ pub fn uci_loop() {
                 }
             }
             "go" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 if !board_valid {
                     println!("info string error refusing go on invalid position");
                     println!("bestmove 0000");
@@ -436,6 +445,7 @@ pub fn uci_loop() {
                 }
 
                 stop_flag.store(false, Ordering::Relaxed);
+                ponder_flag.store(false, Ordering::Relaxed);
 
                 let mut limits = SearchLimits::default();
                 let mut wtime: Option<u128> = None;
@@ -444,6 +454,7 @@ pub fn uci_loop() {
                 let mut binc: u128 = 0;
                 let mut movestogo: Option<u128> = None;
                 let mut movetime: Option<u128> = None;
+                let mut is_ponder = false;
 
                 let mut i = 1;
                 while i < tokens.len() {
@@ -483,12 +494,15 @@ pub fn uci_loop() {
                         "infinite" => {
                             limits.infinite = true;
                         }
+                        "ponder" => {
+                            is_ponder = true;
+                        }
                         _ => {}
                     }
                     i += 1;
                 }
 
-                if own_book && !limits.infinite && let Some(bm) = book::probe(&mut board, game_seed) {
+                if own_book && !limits.infinite && !is_ponder && let Some(bm) = book::probe(&mut board, game_seed) {
                     let mut after = board.clone();
                     if after.make_move(bm) {
                         last_after_ours = Some(after);
@@ -517,6 +531,11 @@ pub fn uci_loop() {
                     limits.hard_time_ms = hard;
                 }
 
+                if is_ponder {
+                    ponder_flag.store(true, Ordering::Release);
+                    limits.ponder_flag = Some(ponder_flag.clone());
+                }
+
                 let mut st = engine.take().expect("engine state available");
                 let mut search_board = board.clone();
                 let sf = stop_flag.clone();
@@ -539,18 +558,27 @@ pub fn uci_loop() {
                         }
                     }
                     let mut out = io::stdout();
-                    let _ = writeln!(out, "bestmove {}", res.best_move.to_uci());
+                    if !res.ponder_move.is_null() {
+                        let _ = writeln!(
+                            out,
+                            "bestmove {} ponder {}",
+                            res.best_move.to_uci(),
+                            res.ponder_move.to_uci()
+                        );
+                    } else {
+                        let _ = writeln!(out, "bestmove {}", res.best_move.to_uci());
+                    }
                     let _ = out.flush();
                     (st, after_board)
                 }));
             }
             "bench" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 let d = tokens.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
                 run_bench(d);
             }
             "perft" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 let d = tokens.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
                 let t0 = Instant::now();
                 let nodes = perft(&mut board, d);
@@ -561,24 +589,24 @@ pub fn uci_loop() {
                 );
             }
             "perft-suite" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 run_perft_suite();
             }
             "eval" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 let mut pt = PawnTable::new();
                 println!("static eval: {} cp", evaluate(&board, &mut pt));
             }
             "d" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 print!("{}", board.display());
             }
             "quit" => {
-                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, true);
                 break;
             }
             _ => {}
         }
     }
-    finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, false);
+    finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, &ponder_flag, false);
 }

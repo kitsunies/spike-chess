@@ -164,6 +164,7 @@ class SpikeEngine:
         hard_timeout: float = 30.0,
         startup_timeout: float = 10.0,
         options: Optional[dict[str, Any]] = None,
+        ponder: bool = False,
     ) -> None:
         if hard_timeout <= 0:
             raise ValueError("hard_timeout must be > 0")
@@ -174,12 +175,14 @@ class SpikeEngine:
         self.binary_path: Path = self._candidate_binaries[0]
         self.hard_timeout: float = float(hard_timeout)
         self.startup_timeout: float = float(startup_timeout)
+        self.ponder: bool = bool(ponder)
 
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen[str]] = None
         self._line_queue: queue.Queue[Optional[str]] = queue.Queue()
         self._reader_thread: Optional[threading.Thread] = None
         self._closed: bool = False
+        self._pondering: bool = False
 
         self._options: dict[str, Any] = dict(options) if options else {}
         self.engine_id: dict[str, str] = {}
@@ -220,8 +223,38 @@ class SpikeEngine:
     def close(self) -> None:
         """Gracefully shut down the underlying Spike subprocess."""
         with self._lock:
+            self._pondering = False
             self._closed = True
             self._kill_locked(graceful=True)
+
+    def _stop_ponder_locked(self) -> None:
+        """Stop an active background ponder search (completes in <1 ms via async UCI)."""
+        if not self._pondering:
+            return
+        self._pondering = False
+        if self._proc is None or self._proc.poll() is not None:
+            return
+        try:
+            self._send_locked("stop")
+            self._read_until_locked(lambda ln: ln.startswith("bestmove "), timeout=0.5)
+        except SpikeEngineError:
+            self._restart_locked()
+
+    def _start_ponder_locked(self, pos_cmd: str, best_move: str, ponder_move: str) -> None:
+        """Start background TT warm-up search on the predicted opponent reply."""
+        if not self.ponder or best_move == "0000" or not ponder_move:
+            return
+        if " moves " in pos_cmd:
+            ponder_pos = f"{pos_cmd} {best_move} {ponder_move}"
+        else:
+            ponder_pos = f"{pos_cmd} moves {best_move} {ponder_move}"
+        try:
+            self._drain_queue_locked()
+            self._send_locked(ponder_pos)
+            self._send_locked("go infinite")
+            self._pondering = True
+        except SpikeEngineError:
+            self._pondering = False
 
     # ------------------------------------------------------------------
     # Internal subprocess management
@@ -238,6 +271,7 @@ class SpikeEngine:
             q.put(None)
 
     def _kill_locked(self, *, graceful: bool) -> None:
+        self._pondering = False
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -393,6 +427,7 @@ class SpikeEngine:
         with self._lock:
             self._options[name] = value
             self._ensure_running_locked()
+            self._stop_ponder_locked()
             cmd = f"setoption name {name} value {_format_uci_option(value)}"
             try:
                 self._drain_queue_locked()
@@ -407,6 +442,7 @@ class SpikeEngine:
         """Reset engine state (transposition table and search heuristics) for a new game."""
         with self._lock:
             self._ensure_running_locked()
+            self._stop_ponder_locked()
             try:
                 self._drain_queue_locked()
                 self._send_locked("ucinewgame")
@@ -479,6 +515,7 @@ class SpikeEngine:
         return " ".join(parts)
 
     def _run_search_locked(self, pos_cmd: str, go_cmd: str, timeout: float) -> str:
+        self._stop_ponder_locked()
         self._drain_queue_locked()
         self._send_locked(pos_cmd)
         self._send_locked(go_cmd)
@@ -495,6 +532,8 @@ class SpikeEngine:
             err_lines = [ln for ln in self.last_info if ln.startswith("info string error")]
             if err_lines:
                 raise ValueError(err_lines[-1])
+        elif self.ponder and self.last_ponder:
+            self._start_ponder_locked(pos_cmd, tokens[1], self.last_ponder)
         return tokens[1]
 
     def best_move(

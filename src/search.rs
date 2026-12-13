@@ -49,6 +49,8 @@ pub struct SearchLimits {
     pub fixed_time: bool,
     pub infinite: bool,
     pub silent: bool,
+    pub ponder_flag: Option<Arc<AtomicBool>>,
+    pub tt_aged_by_caller: bool,
 }
 
 impl Default for SearchLimits {
@@ -62,6 +64,8 @@ impl Default for SearchLimits {
             fixed_time: false,
             infinite: false,
             silent: false,
+            ponder_flag: None,
+            tt_aged_by_caller: false,
         }
     }
 }
@@ -69,6 +73,7 @@ impl Default for SearchLimits {
 #[allow(dead_code)]
 pub struct SearchResult {
     pub best_move: Move,
+    pub ponder_move: Move,
     pub score: i32,
     pub depth: i32,
     pub nodes: u64,
@@ -84,6 +89,7 @@ pub struct Searcher {
     start_time: Instant,
     limits: SearchLimits,
     stop_flag: bool,
+    was_pondering: bool,
     ext_stop: Option<Arc<AtomicBool>>,
     killers: [[Move; 2]; MAX_PLY],
     history: [[[i32; 64]; 64]; 2],
@@ -126,6 +132,7 @@ impl Searcher {
             start_time: Instant::now(),
             limits: SearchLimits::default(),
             stop_flag: false,
+            was_pondering: false,
             ext_stop: None,
             killers: [[Move::NULL; 2]; MAX_PLY],
             history: [[[0; 64]; 64]; 2],
@@ -349,6 +356,23 @@ impl Searcher {
     }
 
     #[inline(always)]
+    fn is_pondering(&mut self) -> bool {
+        if !self.was_pondering {
+            return false;
+        }
+        if let Some(ref pf) = self.limits.ponder_flag
+            && pf.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        // Transitioned from `go ponder` to normal search via `ponderhit`:
+        // reset clock so the post-ponderhit budget applies cleanly.
+        self.was_pondering = false;
+        self.start_time = Instant::now();
+        false
+    }
+
+    #[inline(always)]
     fn check_limits(&mut self) -> bool {
         if self.stop_flag {
             return true;
@@ -361,6 +385,7 @@ impl Searcher {
                 return true;
             }
             if !self.limits.infinite
+                && !self.is_pondering()
                 && (self.nodes >= self.limits.max_nodes
                     || self.start_time.elapsed().as_millis() >= self.limits.hard_time_ms)
             {
@@ -537,6 +562,11 @@ impl Searcher {
         self.start_time = Instant::now();
         self.limits = limits;
         self.stop_flag = false;
+        self.was_pondering = self
+            .limits
+            .ponder_flag
+            .as_ref()
+            .is_some_and(|pf| pf.load(Ordering::Relaxed));
         self.age_history();
         self.killers = [[Move::NULL; 2]; MAX_PLY];
         self.excluded_move = [Move::NULL; MAX_PLY];
@@ -547,7 +577,7 @@ impl Searcher {
         #[cfg(feature = "nnue")]
         self.nnue.refresh(board);
 
-        if self.thread_id == 0 {
+        if self.thread_id == 0 && !self.limits.tt_aged_by_caller {
             tt.new_search();
         }
 
@@ -561,8 +591,17 @@ impl Searcher {
             }
         }
         if legal_moves.len == 0 {
+            while self.is_pondering() {
+                if let Some(ref ext) = self.ext_stop
+                    && ext.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             return SearchResult {
                 best_move: Move::NULL,
+                ponder_move: Move::NULL,
                 score: 0,
                 depth: 0,
                 nodes: 0,
@@ -574,7 +613,11 @@ impl Searcher {
         let mut best_score = 0i32;
         let mut completed_depth = 0i32;
 
-        let max_d = if legal_moves.len == 1 && !self.limits.infinite && self.limits.max_depth > 4 {
+        let max_d = if legal_moves.len == 1
+            && !self.limits.infinite
+            && !self.was_pondering
+            && self.limits.max_depth > 4
+        {
             4
         } else {
             self.limits.max_depth.min((MAX_PLY - 2) as i32)
@@ -695,7 +738,11 @@ impl Searcher {
                 );
             }
 
-            if !self.limits.infinite && !self.limits.fixed_time && self.limits.soft_time_ms < u128::MAX {
+            if !self.limits.infinite
+                && !self.is_pondering()
+                && !self.limits.fixed_time
+                && self.limits.soft_time_ms < u128::MAX
+            {
                 let bm_idx = (best_move.from_sq() << 6) | best_move.to_sq();
                 let bm_frac = if self.nodes > 0 {
                     self.root_move_nodes[bm_idx] as f64 / self.nodes as f64
@@ -723,18 +770,58 @@ impl Searcher {
                 }
             }
 
-            if !self.limits.infinite && self.nodes >= self.limits.soft_nodes {
+            if !self.limits.infinite && !self.is_pondering() && self.nodes >= self.limits.soft_nodes {
                 break;
             }
 
-            // Early exit only when WE have a forced win; never stop early while getting mated (B16).
-            if !self.limits.infinite && score >= MATE_THRESHOLD && depth >= 6 {
+            // Early exit only when WE have a forced win; never stop early while getting mated (B16) or pondering.
+            if !self.limits.infinite && !self.is_pondering() && score >= MATE_THRESHOLD && depth >= 6 {
                 break;
+            }
+        }
+
+        // UCI spec: never output bestmove while still pondering; wait for ponderhit or stop.
+        while !self.stop_flag && self.is_pondering() {
+            if let Some(ref ext) = self.ext_stop
+                && ext.load(Ordering::Relaxed)
+            {
+                self.stop_flag = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Extract and validate ponder move from PV[1] (or TT fallback after playing best_move).
+        let mut ponder_move = Move::NULL;
+        if !best_move.is_null() {
+            let mut after = board.clone();
+            if after.make_move(best_move) {
+                let mut cand = if self.pv_len[0] >= 2 && self.pv_table[0][0] == best_move {
+                    self.pv_table[0][1]
+                } else {
+                    Move::NULL
+                };
+                if cand.is_null()
+                    && let Some(entry) = tt.probe(after.hash)
+                {
+                    cand = entry.best_move;
+                }
+                if !cand.is_null() {
+                    let mut reply_raw = MoveList::new();
+                    generate_all(&after, &mut reply_raw);
+                    for &rm in reply_raw.as_slice() {
+                        if rm == cand && after.make_move(rm) {
+                            ponder_move = rm;
+                            break;
+                        }
+                    }
+                }
             }
         }
 
         SearchResult {
             best_move,
+            ponder_move,
             score: best_score,
             depth: completed_depth,
             nodes: self.nodes,
@@ -1469,6 +1556,8 @@ pub fn search_smp(
 
     // Age TT before spawning helper threads so their first stores use the new generation (B17).
     tt.new_search();
+    let mut main_limits = limits.clone();
+    main_limits.tt_aged_by_caller = true;
 
     let main_result = std::thread::scope(|scope| {
         for helper in helpers.iter_mut() {
@@ -1476,6 +1565,8 @@ pub fn search_smp(
             let mut h_limits = limits.clone();
             h_limits.silent = true;
             h_limits.infinite = true;
+            h_limits.ponder_flag = None;
+            h_limits.tt_aged_by_caller = true;
             h_limits.max_depth = (MAX_PLY - 2) as i32;
             h_limits.soft_time_ms = u128::MAX;
             h_limits.hard_time_ms = u128::MAX;
@@ -1486,7 +1577,7 @@ pub fn search_smp(
             });
         }
 
-        let res = main_searcher.search(board, tt, limits);
+        let res = main_searcher.search(board, tt, main_limits);
         stop_flag.store(true, Ordering::Release);
         res
     });
