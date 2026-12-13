@@ -5,7 +5,7 @@ edition = "2024"
 description = "Spike — High-performance Rust chess engine with BMI2 PEXT, PGO, SIMD NNUE, and automated Elo gauntlet"
 
 [features]
-default = []
+default = ["embed-nnue", "embed-book"]
 nnue = []
 embed-nnue = ["nnue"]
 embed-book = []

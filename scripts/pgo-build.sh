@@ -5,10 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 TARGET_CPU="${1:-native}" # pass "x86-64-v3" for portable server builds
-FEATURES="${2:-embed-nnue}" # pass "nnue" for external-only or "" for pure classical
-FEAT_ARGS=()
+FEATURES="${2:-embed-nnue,embed-book}" # pass "embed-book" for pure classical (uses --no-default-features)
+FEAT_ARGS=(--no-default-features)
 if [[ -n "$FEATURES" ]]; then
-  FEAT_ARGS=(--features "$FEATURES")
+  FEAT_ARGS+=(--features "$FEATURES")
 fi
 PGO_DIR="$ROOT/pgo-data"
 rm -rf "$PGO_DIR"

@@ -19,7 +19,8 @@
 
 use crate::board::Board;
 use crate::movegen::{generate_all, parse_uci_move};
-use crate::types::{Color, Move, MoveList};
+use crate::types::{Color, Move, MoveList, Piece};
+use crate::zobrist;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -830,17 +831,25 @@ fn book_table() -> &'static BookMap {
     })
 }
 
-/// Probe the built-in Zobrist-indexed fortress opening book + deep pre-computed SPKB cheat sheet.
-/// Works identically for both `position startpos moves ...` and `position fen ...`,
-/// and automatically handles move-order transpositions.
-pub fn probe(board: &mut Board, game_seed: u64) -> Option<Move> {
-    if let Some(entries) = book_table().get(&board.hash)
+/// Eagerly initialize both the curated book table and embedded SPKB deep book.
+pub fn warmup() {
+    let _ = book_table();
+    let _ = get_deep_book();
+}
+
+/// Number of entries currently loaded in the SPKB deep book.
+pub fn deep_book_len() -> usize {
+    get_deep_book().map(|b| b.len()).unwrap_or(0)
+}
+
+fn probe_with_hash(board: &mut Board, hash: u64, game_seed: u64) -> Option<Move> {
+    if let Some(entries) = book_table().get(&hash)
         && !entries.is_empty()
     {
         let total_weight: u64 = entries.iter().map(|e| e.weight as u64).sum();
         if total_weight > 0 {
             // SplitMix64 hash of board hash + game_seed for reproducible weighted variety across games
-            let mut x = board.hash ^ game_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut x = hash ^ game_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             x ^= x >> 31;
@@ -866,11 +875,46 @@ pub fn probe(board: &mut Board, game_seed: u64) -> Option<Move> {
 
     // Fall through to deep pre-computed SPKB binary cheat-sheet (O(log N) binary search, ~15ns)
     if let Some(deep) = get_deep_book()
-        && let Ok(idx) = deep.binary_search_by_key(&board.hash, |e| e.hash)
+        && let Ok(idx) = deep.binary_search_by_key(&hash, |e| e.hash)
     {
         let mv = deep[idx].mv;
         if is_legal_move(board, mv) {
             return Some(mv);
+        }
+    }
+    None
+}
+
+/// Probe the built-in Zobrist-indexed fortress opening book + deep pre-computed SPKB cheat sheet.
+/// Works identically for both `position startpos moves ...` and `position fen ...` (including
+/// FEN producers like python-chess that write `ep = '-'` when no legal en-passant capture exists),
+/// and automatically handles move-order transpositions.
+pub fn probe(board: &mut Board, game_seed: u64) -> Option<Move> {
+    if let Some(mv) = probe_with_hash(board, board.hash, game_seed) {
+        return Some(mv);
+    }
+
+    // En-passant hash fallback: Spike's make_move always hashes ep_file after a double pawn push,
+    // whereas FEN producers like python-chess write '-' unless an ep capture is legal.
+    if board.ep_sq == 64 {
+        let z = zobrist::keys();
+        let opp = board.side.flip();
+        let opp_pawns = board.piece_bb(opp, Piece::Pawn);
+        let occ = board.occ();
+        for f in 0..8usize {
+            let (pawn_sq, sq_mid, sq_orig) = match opp {
+                Color::White => (24 + f, 16 + f, 8 + f),
+                Color::Black => (32 + f, 40 + f, 48 + f),
+            };
+            if ((opp_pawns >> pawn_sq) & 1) != 0
+                && ((occ >> sq_mid) & 1) == 0
+                && ((occ >> sq_orig) & 1) == 0
+            {
+                let alt_hash = board.hash ^ z.ep_file[f];
+                if let Some(mv) = probe_with_hash(board, alt_hash, game_seed) {
+                    return Some(mv);
+                }
+            }
         }
     }
     None

@@ -128,6 +128,66 @@ impl Board {
             b.fullmove = parts[5].parse().unwrap_or(1);
         }
 
+        // Validate structural legality so malformed FENs cannot crash search/movegen.
+        let wk = b.piece_bb(Color::White, Piece::King);
+        let bk = b.piece_bb(Color::Black, Piece::King);
+        if wk.count_ones() != 1 || bk.count_ones() != 1 {
+            return Err("FEN must contain exactly one king per side".into());
+        }
+        if b.colors[0].count_ones() > 16 || b.colors[1].count_ones() > 16 {
+            return Err("FEN has more than 16 pieces for a side".into());
+        }
+        const RANK_1_8: u64 = 0xFF00_0000_0000_00FF;
+        if (b.pieces[Piece::Pawn.index()] & RANK_1_8) != 0 {
+            return Err("FEN contains pawn on rank 1 or 8".into());
+        }
+        if b.in_check(b.side.flip()) {
+            return Err("FEN has side not to move already in check".into());
+        }
+
+        // Mask castling rights to actual king and rook placement.
+        if b.mailbox[4] != Piece::King || (b.colors[0] & (1u64 << 4)) == 0 {
+            b.castling &= !(CASTLE_WK | CASTLE_WQ);
+        }
+        if b.mailbox[7] != Piece::Rook || (b.colors[0] & (1u64 << 7)) == 0 {
+            b.castling &= !CASTLE_WK;
+        }
+        if b.mailbox[0] != Piece::Rook || (b.colors[0] & (1u64 << 0)) == 0 {
+            b.castling &= !CASTLE_WQ;
+        }
+        if b.mailbox[60] != Piece::King || (b.colors[1] & (1u64 << 60)) == 0 {
+            b.castling &= !(CASTLE_BK | CASTLE_BQ);
+        }
+        if b.mailbox[63] != Piece::Rook || (b.colors[1] & (1u64 << 63)) == 0 {
+            b.castling &= !CASTLE_BK;
+        }
+        if b.mailbox[56] != Piece::Rook || (b.colors[1] & (1u64 << 56)) == 0 {
+            b.castling &= !CASTLE_BQ;
+        }
+
+        // Drop impossible en-passant squares.
+        if b.ep_sq < 64 {
+            let ep = b.ep_sq as usize;
+            let ep_rank = ep / 8;
+            let valid_ep = match b.side {
+                Color::White => {
+                    ep_rank == 5
+                        && b.mailbox[ep] == Piece::None
+                        && b.mailbox[ep - 8] == Piece::Pawn
+                        && ((b.colors[1] >> (ep - 8)) & 1) != 0
+                }
+                Color::Black => {
+                    ep_rank == 2
+                        && b.mailbox[ep] == Piece::None
+                        && b.mailbox[ep + 8] == Piece::Pawn
+                        && ((b.colors[0] >> (ep + 8)) & 1) != 0
+                }
+            };
+            if !valid_ep {
+                b.ep_sq = 64;
+            }
+        }
+
         b.hash = b.compute_hash();
         b.pawn_hash = b.compute_pawn_hash();
         b.non_pawn_hash = b.compute_non_pawn_hashes();
@@ -584,7 +644,19 @@ impl Board {
     #[inline]
     pub fn is_draw(&self, search_ply: usize) -> bool {
         if self.halfmove >= 100 {
-            return true;
+            if !self.in_check(self.side) {
+                return true;
+            }
+            // Checkmate on the 100th half-move takes precedence over the 50-move draw rule.
+            let mut copy = self.clone();
+            let mut list = crate::types::MoveList::new();
+            crate::movegen::generate_all(&copy, &mut list);
+            for &m in list.as_slice() {
+                if copy.make_move(m) {
+                    return true;
+                }
+            }
+            return false;
         }
         let len = self.history.len();
         let max_back = (self.halfmove as usize).min(len);

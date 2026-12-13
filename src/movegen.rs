@@ -408,10 +408,18 @@ pub fn perft(board: &mut Board, depth: u32) -> u64 {
 }
 
 pub fn parse_uci_move(board: &mut Board, uci: &str) -> Option<Move> {
+    let norm = uci.trim().to_ascii_lowercase();
+    let mapped = match norm.as_str() {
+        "e1h1" if board.side == Color::White && board.mailbox[4] == Piece::King => "e1g1",
+        "e1a1" if board.side == Color::White && board.mailbox[4] == Piece::King => "e1c1",
+        "e8h8" if board.side == Color::Black && board.mailbox[60] == Piece::King => "e8g8",
+        "e8a8" if board.side == Color::Black && board.mailbox[60] == Piece::King => "e8c8",
+        s => s,
+    };
     let mut list = MoveList::new();
     generate_all(board, &mut list);
     for &m in list.as_slice() {
-        if m.to_uci() == uci && board.make_move(m) {
+        if m.to_uci() == mapped && board.make_move(m) {
             board.unmake_move(m);
             return Some(m);
         }

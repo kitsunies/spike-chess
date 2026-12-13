@@ -42,11 +42,15 @@ class SpikeHTTPServer(ThreadingHTTPServer):
         engine: SpikeEngine,
         *,
         default_movetime_ms: int = 200,
+        max_movetime_ms: int = 60_000,
+        api_token: Optional[str] = None,
         quiet: bool = False,
     ) -> None:
         self.engine = engine
         self.engine_lock = threading.Lock()
         self.default_movetime_ms = int(default_movetime_ms)
+        self.max_movetime_ms = max(100, min(60_000, int(max_movetime_ms)))
+        self.api_token = api_token or None
         self.quiet = quiet
         super().__init__(server_address, SpikeRequestHandler)
 
@@ -115,7 +119,21 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
 
+    def _check_auth(self) -> bool:
+        expected = self.server.api_token
+        if not expected:
+            return True
+        auth = self.headers.get("Authorization", "")
+        if auth == f"Bearer {expected}":
+            return True
+        if self.headers.get("X-API-Key", "") == expected:
+            return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Missing or invalid API token"})
+        return False
+
     def do_POST(self) -> None:
+        if not self._check_auth():
+            return
         path = self.path.split("?", 1)[0]
 
         if path == "/newgame":
@@ -160,7 +178,29 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
             depth = _opt_int("depth")
             movestogo = _opt_int("movestogo")
             nodes = _opt_int("nodes")
+            contempt = _opt_int("contempt")
+            own_book_req = payload.get("own_book")
+            if own_book_req is not None and not isinstance(own_book_req, bool):
+                raise ValueError("'own_book' must be a boolean")
             new_game = bool(payload.get("new_game", False))
+
+            max_mt = self.server.max_movetime_ms
+            if movetime_ms is not None:
+                if movetime_ms < 1 or movetime_ms > max_mt:
+                    raise ValueError(f"'movetime_ms' must be in 1..{max_mt}")
+            if depth is not None:
+                if depth < 1 or depth > 64:
+                    raise ValueError("'depth' must be in 1..64")
+            if nodes is not None:
+                if nodes < 1 or nodes > 50_000_000:
+                    raise ValueError("'nodes' must be in 1..50000000")
+            if contempt is not None:
+                if contempt < -100 or contempt > 100:
+                    raise ValueError("'contempt' must be in -100..100")
+
+            # Always enforce a movetime ceiling when depth/nodes are used so DoS depth=64 cannot stall.
+            if (depth is not None or nodes is not None) and movetime_ms is None:
+                movetime_ms = max_mt
 
             if (
                 movetime_ms is None
@@ -169,7 +209,11 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
                 and depth is None
                 and nodes is None
             ):
-                movetime_ms = self.server.default_movetime_ms
+                movetime_ms = min(self.server.default_movetime_ms, max_mt)
+
+            # Derive per-request hard_timeout cleanly from budget.
+            budget_s = (movetime_ms / 1000.0) if movetime_ms is not None else 15.0
+            req_hard_timeout = max(2.0, min(self.server.engine.hard_timeout, budget_s + 2.0))
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
@@ -178,6 +222,10 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
             with self.server.engine_lock:
                 if new_game:
                     self.server.engine.new_game()
+                if contempt is not None:
+                    self.server.engine.set_option("Contempt", contempt)
+                if own_book_req is not None:
+                    self.server.engine.set_option("OwnBook", own_book_req)
                 move = self.server.engine.best_move(
                     fen=fen,
                     moves=moves,
@@ -189,7 +237,11 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
                     depth=depth,
                     movestogo=movestogo,
                     nodes=nodes,
+                    hard_timeout=req_hard_timeout,
                 )
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
         except SpikeEngineError as exc:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
             return
@@ -198,7 +250,7 @@ class SpikeRequestHandler(BaseHTTPRequestHandler):
 
 
 def create_server(
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 8080,
     *,
     binary_path: Optional[str] = None,
@@ -209,6 +261,8 @@ def create_server(
     book_file: Optional[str] = None,
     own_book: Optional[bool] = None,
     default_movetime_ms: int = 200,
+    max_movetime_ms: int = 60_000,
+    api_token: Optional[str] = None,
     hard_timeout: float = 30.0,
     quiet: bool = False,
 ) -> SpikeHTTPServer:
@@ -236,13 +290,15 @@ def create_server(
         (host, port),
         engine,
         default_movetime_ms=default_movetime_ms,
+        max_movetime_ms=max_movetime_ms,
+        api_token=api_token,
         quiet=quiet,
     )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Spike Chess HTTP API server (stdlib only)")
-    parser.add_argument("--host", default=os.environ.get("SPIKE_HOST", "0.0.0.0"))
+    parser.add_argument("--host", default=os.environ.get("SPIKE_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080")))
     parser.add_argument("--binary", default=None, help="Path to spike binary (default: auto/SPIKE_BIN)")
     parser.add_argument("--hash", dest="hash_mb", type=int, default=64, help="UCI Hash MB")
@@ -250,6 +306,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--move-overhead", type=int, default=25, help="UCI Move Overhead ms")
     parser.add_argument("--eval-file", default=None, help="Optional NNUE EvalFile path")
     parser.add_argument("--book-file", default=None, help="Optional external SPKB BookFile path")
+    parser.add_argument("--token", default=os.environ.get("SPIKE_API_TOKEN"), help="Optional API token")
+    parser.add_argument("--max-movetime", type=int, default=60_000, help="Hard cap on per-request movetime_ms")
     book_grp = parser.add_mutually_exclusive_group()
     book_grp.add_argument("--own-book", action="store_true", help="Enable Spike built-in opening book")
     book_grp.add_argument("--no-own-book", action="store_true", help="Disable Spike built-in opening book")
@@ -279,6 +337,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         book_file=args.book_file,
         own_book=True if args.own_book else (False if args.no_own_book else None),
         default_movetime_ms=args.default_movetime,
+        max_movetime_ms=args.max_movetime,
+        api_token=args.token,
         hard_timeout=args.hard_timeout,
         quiet=args.quiet,
     )

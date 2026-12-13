@@ -46,6 +46,7 @@ pub struct SearchLimits {
     pub soft_nodes: u64,
     pub soft_time_ms: u128,
     pub hard_time_ms: u128,
+    pub fixed_time: bool,
     pub infinite: bool,
     pub silent: bool,
 }
@@ -58,6 +59,7 @@ impl Default for SearchLimits {
             soft_nodes: u64::MAX,
             soft_time_ms: u128::MAX,
             hard_time_ms: u128::MAX,
+            fixed_time: false,
             infinite: false,
             silent: false,
         }
@@ -106,6 +108,8 @@ pub struct Searcher {
     move_to_stack: [usize; MAX_PLY],
     excluded_move: [Move; MAX_PLY],
     root_move_nodes: [u64; 4096],
+    iter_best_move: Move,
+    iter_best_score: i32,
     pawn_table: PawnTable,
     #[cfg(feature = "nnue")]
     nnue: NnueState,
@@ -143,6 +147,8 @@ impl Searcher {
             move_to_stack: [0; MAX_PLY],
             excluded_move: [Move::NULL; MAX_PLY],
             root_move_nodes: [0; 4096],
+            iter_best_move: Move::NULL,
+            iter_best_score: -INF,
             pawn_table: PawnTable::new(),
             #[cfg(feature = "nnue")]
             nnue: NnueState::new(),
@@ -584,6 +590,8 @@ impl Searcher {
             }
 
             self.seldepth = 0;
+            self.iter_best_move = Move::NULL;
+            self.iter_best_score = -INF;
 
             let score = if depth >= 5 && prev_score.abs() < MATE_THRESHOLD - 100 {
                 let mut delta = 14 + ((self.thread_id as i32) * 3) % 10;
@@ -618,6 +626,11 @@ impl Searcher {
             };
 
             if self.stop_flag && depth > 1 {
+                // Adopt an already-proven root improvement from the interrupted iteration (B5).
+                if !self.iter_best_move.is_null() && self.iter_best_score > best_score {
+                    best_move = self.iter_best_move;
+                    best_score = self.iter_best_score;
+                }
                 break;
             }
 
@@ -671,7 +684,7 @@ impl Searcher {
                 );
             }
 
-            if !self.limits.infinite && self.limits.soft_time_ms < u128::MAX {
+            if !self.limits.infinite && !self.limits.fixed_time && self.limits.soft_time_ms < u128::MAX {
                 let bm_idx = (best_move.from_sq() << 6) | best_move.to_sq();
                 let bm_frac = if self.nodes > 0 {
                     self.root_move_nodes[bm_idx] as f64 / self.nodes as f64
@@ -703,7 +716,8 @@ impl Searcher {
                 break;
             }
 
-            if !self.limits.infinite && score.abs() >= MATE_THRESHOLD && depth >= 6 {
+            // Early exit only when WE have a forced win; never stop early while getting mated (B16).
+            if !self.limits.infinite && score >= MATE_THRESHOLD && depth >= 6 {
                 break;
             }
         }
@@ -1151,6 +1165,10 @@ impl Searcher {
 
                 if score > alpha {
                     alpha = score;
+                    if is_root {
+                        self.iter_best_move = m;
+                        self.iter_best_score = score;
+                    }
 
                     if ply < MAX_PLY - 1 {
                         self.pv_table[ply][0] = m;
@@ -1427,6 +1445,9 @@ pub fn search_smp(
         h.nnue_blend = nnue_blend;
         h.set_external_stop(stop_flag.clone());
     }
+
+    // Age TT before spawning helper threads so their first stores use the new generation (B17).
+    tt.new_search();
 
     let main_result = std::thread::scope(|scope| {
         for helper in helpers.iter_mut() {

@@ -48,17 +48,9 @@ def is_valid_uci_move(move: str) -> bool:
     return bool(move and _UCI_MOVE_RE.match(move))
 
 
-def find_spike_binary(binary_path: Optional[Union[str, os.PathLike[str]]] = None) -> Path:
-    """Locate the compiled `spike` binary.
-
-    Search order:
-    1. Explicit `binary_path` argument
-    2. `SPIKE_BIN` environment variable
-    3. `<repo>/target/release/spike`
-    4. `<repo>/dist/spike-{native,avx2,generic}`
-    5. `./target/release/spike`
-    6. `spike` on `$PATH`
-    """
+def _discover_candidate_binaries(
+    binary_path: Optional[Union[str, os.PathLike[str]]] = None,
+) -> list[Path]:
     searched: list[str] = []
 
     def _check(candidate: Union[str, os.PathLike[str]]) -> Optional[Path]:
@@ -71,39 +63,50 @@ def find_spike_binary(binary_path: Optional[Union[str, os.PathLike[str]]] = None
     if binary_path is not None:
         found = _check(binary_path)
         if found is not None:
-            return found
+            return [found]
         raise FileNotFoundError(f"Spike binary not found or not executable: {binary_path}")
 
     env_bin = os.environ.get("SPIKE_BIN")
     if env_bin:
         found = _check(env_bin)
         if found is not None:
-            return found
+            return [found]
         raise FileNotFoundError(f"SPIKE_BIN points to missing or non-executable file: {env_bin}")
 
     repo_root = Path(__file__).resolve().parent.parent
-    candidates: list[Path] = [
+    raw_candidates: list[Path] = [
         repo_root / "target" / "release" / "spike",
         repo_root / "dist" / "spike-native",
         repo_root / "dist" / "spike-avx2",
+        repo_root / "dist" / "spike-avx2-nopext",
         repo_root / "dist" / "spike-generic",
+        repo_root / "dist" / "spike-classical",
         Path.cwd() / "target" / "release" / "spike",
     ]
-    for cand in candidates:
-        found = _check(cand)
-        if found is not None:
-            return found
-
     which_bin = shutil.which("spike")
     if which_bin:
-        found = _check(which_bin)
-        if found is not None:
-            return found
+        raw_candidates.append(Path(which_bin))
+
+    found_list: list[Path] = []
+    seen: set[Path] = set()
+    for cand in raw_candidates:
+        found = _check(cand)
+        if found is not None and found not in seen:
+            seen.add(found)
+            found_list.append(found)
+
+    if found_list:
+        return found_list
 
     raise FileNotFoundError(
         "Could not locate Spike binary. Set SPIKE_BIN or build with `cargo build --release`. "
         f"Searched: {', '.join(searched)}"
     )
+
+
+def find_spike_binary(binary_path: Optional[Union[str, os.PathLike[str]]] = None) -> Path:
+    """Locate the compiled `spike` binary."""
+    return _discover_candidate_binaries(binary_path=binary_path)[0]
 
 
 def _format_uci_option(value: Any) -> str:
@@ -112,11 +115,18 @@ def _format_uci_option(value: Any) -> str:
     return str(value)
 
 
+def _board_to_fen(obj: Any) -> str:
+    try:
+        return str(obj.fen(en_passant="fen"))
+    except TypeError:
+        return str(obj.fen())
+
+
 def _normalize_fen(fen: Any) -> Optional[str]:
     if fen is None:
         return None
     if not isinstance(fen, str) and hasattr(fen, "fen") and callable(fen.fen):
-        fen = fen.fen()
+        fen = _board_to_fen(fen)
     fen_str = str(fen).strip()
     if not fen_str or fen_str.lower() == "startpos":
         return None
@@ -160,7 +170,8 @@ class SpikeEngine:
         if startup_timeout <= 0:
             raise ValueError("startup_timeout must be > 0")
 
-        self.binary_path: Path = find_spike_binary(binary_path)
+        self._candidate_binaries: list[Path] = _discover_candidate_binaries(binary_path=binary_path)
+        self.binary_path: Path = self._candidate_binaries[0]
         self.hard_timeout: float = float(hard_timeout)
         self.startup_timeout: float = float(startup_timeout)
 
@@ -258,14 +269,15 @@ class SpikeEngine:
                 except Exception:
                     pass
 
-    def _start_locked(self) -> None:
+    def _start_single_binary_locked(self, bin_path: Path) -> None:
         self._kill_locked(graceful=False)
         self._closed = False
         self._line_queue = queue.Queue()
+        self.binary_path = bin_path
 
         try:
             proc = subprocess.Popen(
-                [str(self.binary_path)],
+                [str(bin_path)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -275,7 +287,7 @@ class SpikeEngine:
                 bufsize=1,
             )
         except OSError as exc:
-            raise SpikeEngineError(f"Failed to launch Spike binary {self.binary_path}: {exc}") from exc
+            raise SpikeEngineError(f"Failed to launch Spike binary {bin_path}: {exc}") from exc
 
         self._proc = proc
         self._reader_thread = threading.Thread(
@@ -302,6 +314,22 @@ class SpikeEngine:
 
         self._send_locked("isready")
         self._read_until_locked(lambda ln: ln == "readyok", timeout=self.startup_timeout)
+
+    def _start_locked(self) -> None:
+        last_err: Optional[Exception] = None
+        for idx, cand in enumerate(self._candidate_binaries):
+            try:
+                self._start_single_binary_locked(cand)
+                if idx > 0:
+                    self._candidate_binaries = [cand] + [
+                        c for c in self._candidate_binaries if c != cand
+                    ]
+                return
+            except SpikeEngineError as exc:
+                last_err = exc
+                self._kill_locked(graceful=False)
+        assert last_err is not None
+        raise last_err
 
     def _restart_locked(self) -> None:
         self.restart_count += 1
@@ -389,6 +417,25 @@ class SpikeEngine:
                 self._restart_locked()
 
     def _build_position_cmd(self, fen: Any, moves: Optional[Iterable[Any]]) -> str:
+        # Preserve full move_stack history for python-chess Board objects (fixes B1 & B2).
+        if (
+            fen is not None
+            and moves is None
+            and not isinstance(fen, str)
+            and hasattr(fen, "move_stack")
+            and hasattr(fen, "root")
+            and callable(fen.root)
+        ):
+            stack = list(getattr(fen, "move_stack", []))
+            if stack:
+                root_board = fen.root()
+                root_fen = _normalize_fen(root_board)
+                norm_moves = _normalize_moves(stack)
+                base = f"position fen {root_fen}" if root_fen is not None else "position startpos"
+                if norm_moves:
+                    return f"{base} moves {' '.join(norm_moves)}"
+                return base
+
         norm_fen = _normalize_fen(fen)
         norm_moves = _normalize_moves(moves)
         base = f"position fen {norm_fen}" if norm_fen is not None else "position startpos"
@@ -444,6 +491,10 @@ class SpikeEngine:
             raise SpikeEngineError(f"Malformed bestmove line from Spike: {best_line!r}")
 
         self.last_ponder = tokens[3] if len(tokens) >= 4 and tokens[2] == "ponder" else None
+        if tokens[1] == "0000":
+            err_lines = [ln for ln in self.last_info if ln.startswith("info string error")]
+            if err_lines:
+                raise ValueError(err_lines[-1])
         return tokens[1]
 
     def best_move(

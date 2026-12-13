@@ -8,10 +8,10 @@ use crate::types::Color;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const ENGINE_NAME: &str = "Spike";
-pub const ENGINE_VERSION: &str = "1.0.0";
+pub const ENGINE_VERSION: &str = "1.1.0";
 
 const BENCH_FENS: &[&str] = &[
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -127,23 +127,91 @@ pub fn run_bench(depth: i32) {
     println!("Bench depth {depth}: {total_nodes} nodes in {elapsed:.2}s ({nps} nps)");
 }
 
+struct EngineState {
+    searcher: Searcher,
+    helpers: Vec<Searcher>,
+    tt: Arc<TranspositionTable>,
+}
+
+fn boards_match_position(a: &Board, b: &Board) -> bool {
+    a.pieces == b.pieces && a.colors == b.colors && a.side == b.side && a.castling == b.castling
+}
+
+fn try_link_fen_from(origin: &Board, target: &Board) -> Option<Board> {
+    if boards_match_position(origin, target) {
+        let mut linked = origin.clone();
+        linked.halfmove = target.halfmove;
+        linked.fullmove = target.fullmove;
+        return Some(linked);
+    }
+    let mut base = origin.clone();
+    let mut list = crate::types::MoveList::new();
+    crate::movegen::generate_all(&base, &mut list);
+    for &m in list.as_slice() {
+        if base.make_move(m) {
+            if boards_match_position(&base, target) {
+                let mut linked = base.clone();
+                linked.halfmove = target.halfmove;
+                linked.fullmove = target.fullmove;
+                return Some(linked);
+            }
+            base.unmake_move(m);
+        }
+    }
+    None
+}
+
+fn parse_nonneg_ms(tok: &str) -> Option<u128> {
+    tok.parse::<i64>().ok().map(|v| v.max(0) as u128)
+}
+
+fn finish_search(
+    active: &mut Option<std::thread::JoinHandle<(EngineState, Option<Board>)>>,
+    engine: &mut Option<EngineState>,
+    last_after_ours: &mut Option<Board>,
+    stop_flag: &Arc<AtomicBool>,
+    send_stop: bool,
+) {
+    if let Some(handle) = active.take() {
+        if send_stop {
+            stop_flag.store(true, Ordering::Release);
+        }
+        if let Ok((st, after_board)) = handle.join() {
+            *engine = Some(st);
+            if after_board.is_some() {
+                *last_after_ours = after_board;
+            }
+        }
+        stop_flag.store(false, Ordering::Release);
+    }
+}
+
 pub fn uci_loop() {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
     let mut board = Board::startpos();
+    let mut board_valid = true;
+    let mut last_after_ours: Option<Board> = None;
     let mut move_history_uci: Vec<String> = Vec::new();
-    let mut tt = TranspositionTable::new_mb(64);
     let mut contempt = 15i32;
     let mut move_overhead_ms = 25u128;
     let mut own_book = true;
-    let mut game_seed = 0u64;
+    let mut game_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
     let mut threads = 1usize;
 
-    let mut searcher = Searcher::new(contempt);
-    let mut helpers: Vec<Searcher> = Vec::new();
     let stop_flag = Arc::new(AtomicBool::new(false));
-    searcher.set_external_stop(stop_flag.clone());
+    let mut initial_searcher = Searcher::new(contempt);
+    initial_searcher.set_external_stop(stop_flag.clone());
+    let mut engine: Option<EngineState> = Some(EngineState {
+        searcher: initial_searcher,
+        helpers: Vec::new(),
+        tt: Arc::new(TranspositionTable::new_mb(64)),
+    });
+    let mut active_search: Option<std::thread::JoinHandle<(EngineState, Option<Board>)>> = None;
 
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -156,8 +224,27 @@ pub fn uci_loop() {
             "uci" => {
                 println!("id name {ENGINE_NAME} {ENGINE_VERSION}");
                 println!("id author Spike Team");
+                #[cfg(feature = "nnue")]
+                {
+                    if let Some(net) = crate::nnue::get_network() {
+                        println!(
+                            "info string NNUE active (SPK{} kb={} H={} buckets={})",
+                            if net.is_pairwise { 3 } else { 2 },
+                            net.king_buckets,
+                            crate::nnue::HIDDEN_SIZE,
+                            crate::nnue::OUTPUT_BUCKETS
+                        );
+                    } else {
+                        println!("info string NNUE feature enabled (no network loaded yet)");
+                    }
+                }
+                #[cfg(not(feature = "nnue"))]
+                {
+                    println!("info string Eval mode: classical (no NNUE)");
+                }
+                println!("info string Book entries: {}", book::deep_book_len());
                 println!("option name Hash type spin default 64 min 1 max 2048");
-                println!("option name Threads type spin default 1 min 1 max 16");
+                println!("option name Threads type spin default 1 min 1 max 64");
                 println!("option name Contempt type spin default 15 min -100 max 100");
                 println!("option name Move Overhead type spin default 25 min 0 max 2000");
                 println!("option name OwnBook type check default true");
@@ -173,20 +260,34 @@ pub fn uci_loop() {
             "isready" => {
                 let _ = crate::attacks::tables();
                 let _ = crate::zobrist::keys();
+                book::warmup();
+                #[cfg(feature = "nnue")]
+                {
+                    let _ = crate::nnue::get_network();
+                }
                 println!("readyok");
                 let _ = stdout.flush();
             }
+            "stop" => {
+                stop_flag.store(true, Ordering::Release);
+            }
             "ucinewgame" => {
-                tt.clear();
-                searcher.clear_heuristics();
-                for h in &mut helpers {
-                    h.clear_heuristics();
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                if let Some(st) = engine.as_mut() {
+                    st.tt.clear();
+                    st.searcher.clear_heuristics();
+                    for h in &mut st.helpers {
+                        h.clear_heuristics();
+                    }
                 }
                 board = Board::startpos();
+                board_valid = true;
+                last_after_ours = None;
                 move_history_uci.clear();
                 game_seed = game_seed.wrapping_add(1);
             }
             "setoption" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
                 if let Some(name_pos) = tokens.iter().position(|&t| t == "name") {
                     let val_pos = tokens.iter().position(|&t| t == "value");
                     let name = match val_pos {
@@ -196,19 +297,23 @@ pub fn uci_loop() {
                     let val = val_pos.map(|vp| tokens[vp + 1..].join(" ")).unwrap_or_default();
                     match name.to_ascii_lowercase().as_str() {
                         "hash" => {
-                            if let Ok(mb) = val.parse::<usize>() {
-                                tt = TranspositionTable::new_mb(mb.clamp(1, 2048));
+                            if let Ok(mb) = val.parse::<usize>()
+                                && let Some(st) = engine.as_mut()
+                            {
+                                st.tt = Arc::new(TranspositionTable::new_mb(mb.clamp(1, 2048)));
                             }
                         }
                         "threads" => {
                             if let Ok(t) = val.parse::<usize>() {
-                                threads = t.clamp(1, 16);
+                                threads = t.clamp(1, 64);
                             }
                         }
                         "contempt" => {
                             if let Ok(c) = val.parse::<i32>() {
                                 contempt = c.clamp(-100, 100);
-                                searcher.contempt = contempt;
+                                if let Some(st) = engine.as_mut() {
+                                    st.searcher.contempt = contempt;
+                                }
                             }
                         }
                         "move overhead" => {
@@ -238,8 +343,10 @@ pub fn uci_loop() {
                         }
                         #[cfg(feature = "nnue")]
                         "nnueblend" => {
-                            if let Ok(b) = val.parse::<i32>() {
-                                searcher.nnue_blend = b.clamp(0, 100);
+                            if let Ok(b) = val.parse::<i32>()
+                                && let Some(st) = engine.as_mut()
+                            {
+                                st.searcher.nnue_blend = b.clamp(0, 100);
                             }
                         }
                         _ => {}
@@ -247,10 +354,16 @@ pub fn uci_loop() {
                 }
             }
             "position" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
                 move_history_uci.clear();
                 let mut idx = 1;
+                let mut parsed_ok = false;
+                let mut is_bare_fen = false;
+                let mut parsed_board = Board::startpos();
+
                 if idx < tokens.len() && tokens[idx] == "startpos" {
-                    board = Board::startpos();
+                    parsed_board = Board::startpos();
+                    parsed_ok = true;
                     idx += 1;
                 } else if idx < tokens.len() && tokens[idx] == "fen" {
                     idx += 1;
@@ -260,30 +373,69 @@ pub fn uci_loop() {
                         idx += 1;
                     }
                     let fen = fen_parts.join(" ");
-                    if let Ok(b) = Board::from_fen(&fen) {
-                        board = b;
+                    match Board::from_fen(&fen) {
+                        Ok(b) => {
+                            parsed_board = b;
+                            parsed_ok = true;
+                            is_bare_fen = idx >= tokens.len() || tokens[idx] != "moves";
+                        }
+                        Err(e) => {
+                            println!("info string error invalid FEN: {e}");
+                            let _ = stdout.flush();
+                        }
+                    }
+                } else {
+                    println!("info string error malformed position command");
+                    let _ = stdout.flush();
+                }
+
+                // Link FEN-only updates to prior game history for 3-fold and book hash continuity (B2).
+                if parsed_ok && is_bare_fen {
+                    if let Some(ref prev) = last_after_ours
+                        && let Some(linked) = try_link_fen_from(prev, &parsed_board)
+                    {
+                        parsed_board = linked;
+                    } else {
+                        let sp = Board::startpos();
+                        if let Some(linked) = try_link_fen_from(&sp, &parsed_board) {
+                            parsed_board = linked;
+                        }
                     }
                 }
-                if idx < tokens.len() && tokens[idx] == "moves" {
+
+                if parsed_ok && idx < tokens.len() && tokens[idx] == "moves" {
                     idx += 1;
                     while idx < tokens.len() {
                         let mv_str = tokens[idx];
-                        if let Some(m) = parse_uci_move(&mut board, mv_str) {
-                            board.make_move(m);
+                        if let Some(m) = parse_uci_move(&mut parsed_board, mv_str)
+                            && parsed_board.make_move(m)
+                        {
                             move_history_uci.push(mv_str.to_string());
+                        } else {
+                            println!("info string error illegal move in position: {mv_str}");
+                            let _ = stdout.flush();
+                            parsed_ok = false;
+                            break;
                         }
                         idx += 1;
                     }
                 }
+
+                board_valid = parsed_ok;
+                if parsed_ok {
+                    board = parsed_board;
+                }
             }
             "go" => {
-                stop_flag.store(false, Ordering::Relaxed);
-
-                if own_book && let Some(bm) = book::probe(&mut board, game_seed) {
-                    println!("bestmove {}", bm.to_uci());
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                if !board_valid {
+                    println!("info string error refusing go on invalid position");
+                    println!("bestmove 0000");
                     let _ = stdout.flush();
                     continue;
                 }
+
+                stop_flag.store(false, Ordering::Relaxed);
 
                 let mut limits = SearchLimits::default();
                 let mut wtime: Option<u128> = None;
@@ -305,23 +457,23 @@ pub fn uci_loop() {
                             i += 1;
                         }
                         "movetime" if i + 1 < tokens.len() => {
-                            movetime = tokens[i + 1].parse().ok();
+                            movetime = parse_nonneg_ms(tokens[i + 1]);
                             i += 1;
                         }
                         "wtime" if i + 1 < tokens.len() => {
-                            wtime = tokens[i + 1].parse().ok();
+                            wtime = parse_nonneg_ms(tokens[i + 1]);
                             i += 1;
                         }
                         "btime" if i + 1 < tokens.len() => {
-                            btime = tokens[i + 1].parse().ok();
+                            btime = parse_nonneg_ms(tokens[i + 1]);
                             i += 1;
                         }
                         "winc" if i + 1 < tokens.len() => {
-                            winc = tokens[i + 1].parse().unwrap_or(0);
+                            winc = parse_nonneg_ms(tokens[i + 1]).unwrap_or(0);
                             i += 1;
                         }
                         "binc" if i + 1 < tokens.len() => {
-                            binc = tokens[i + 1].parse().unwrap_or(0);
+                            binc = parse_nonneg_ms(tokens[i + 1]).unwrap_or(0);
                             i += 1;
                         }
                         "movestogo" if i + 1 < tokens.len() => {
@@ -336,10 +488,21 @@ pub fn uci_loop() {
                     i += 1;
                 }
 
+                if own_book && !limits.infinite && let Some(bm) = book::probe(&mut board, game_seed) {
+                    let mut after = board.clone();
+                    if after.make_move(bm) {
+                        last_after_ours = Some(after);
+                    }
+                    println!("bestmove {}", bm.to_uci());
+                    let _ = stdout.flush();
+                    continue;
+                }
+
                 if let Some(mt) = movetime {
                     let hard = mt.saturating_sub(move_overhead_ms).max(5);
                     limits.soft_time_ms = hard;
                     limits.hard_time_ms = hard;
+                    limits.fixed_time = true;
                 } else if wtime.is_some() || btime.is_some() {
                     let (my_time, my_inc) = match board.side {
                         Color::White => (wtime.unwrap_or(10_000), winc),
@@ -354,26 +517,40 @@ pub fn uci_loop() {
                     limits.hard_time_ms = hard;
                 }
 
-                let res = search_smp(
-                    &mut searcher,
-                    &mut helpers,
-                    &mut board,
-                    &tt,
-                    limits,
-                    threads,
-                    &stop_flag,
-                );
-                println!("bestmove {}", res.best_move.to_uci());
-                let _ = stdout.flush();
-            }
-            "stop" => {
-                stop_flag.store(true, Ordering::Relaxed);
+                let mut st = engine.take().expect("engine state available");
+                let mut search_board = board.clone();
+                let sf = stop_flag.clone();
+                let n_threads = threads;
+                active_search = Some(std::thread::spawn(move || {
+                    let res = search_smp(
+                        &mut st.searcher,
+                        &mut st.helpers,
+                        &mut search_board,
+                        &st.tt,
+                        limits,
+                        n_threads,
+                        &sf,
+                    );
+                    let mut after_board = None;
+                    if !res.best_move.is_null() {
+                        let mut after = search_board.clone();
+                        if after.make_move(res.best_move) {
+                            after_board = Some(after);
+                        }
+                    }
+                    let mut out = io::stdout();
+                    let _ = writeln!(out, "bestmove {}", res.best_move.to_uci());
+                    let _ = out.flush();
+                    (st, after_board)
+                }));
             }
             "bench" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
                 let d = tokens.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
                 run_bench(d);
             }
             "perft" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
                 let d = tokens.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
                 let t0 = Instant::now();
                 let nodes = perft(&mut board, d);
@@ -384,17 +561,24 @@ pub fn uci_loop() {
                 );
             }
             "perft-suite" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
                 run_perft_suite();
             }
             "eval" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
                 let mut pt = PawnTable::new();
                 println!("static eval: {} cp", evaluate(&board, &mut pt));
             }
             "d" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
                 print!("{}", board.display());
             }
-            "quit" => break,
+            "quit" => {
+                finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, true);
+                break;
+            }
             _ => {}
         }
     }
+    finish_search(&mut active_search, &mut engine, &mut last_after_ours, &stop_flag, false);
 }

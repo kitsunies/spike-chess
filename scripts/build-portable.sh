@@ -36,12 +36,13 @@ mkdir -p "$DIST_DIR"
 build_pgo_target() {
   local label="$1"
   local target_cpu="$2"
+  local extra_flags="${3:-}"
   local out_bin="$DIST_DIR/spike-$label"
   local pgo_dir="$PGO_BASE/$label"
   local profdata="$pgo_dir/merged.profdata"
 
   echo "=================================================================="
-  echo "Building PGO target: spike-$label (target-cpu=$target_cpu)"
+  echo "Building PGO target: spike-$label (target-cpu=$target_cpu ${extra_flags})"
   echo "=================================================================="
 
   rm -rf "$pgo_dir"
@@ -49,7 +50,7 @@ build_pgo_target() {
 
   echo "--- [1/3] Instrumented PGO build ($label) ---"
   # shellcheck disable=SC2086
-  RUSTFLAGS="-C target-cpu=$target_cpu -C profile-generate=$pgo_dir" \
+  RUSTFLAGS="-C target-cpu=$target_cpu $extra_flags -C profile-generate=$pgo_dir" \
     cargo build --release $CARGO_FEATURES
 
   echo "--- [2/3] Collecting search & perft profiles ($label) ---"
@@ -62,7 +63,7 @@ build_pgo_target() {
 
   echo "--- [3/3] Final PGO-optimized build ($label) ---"
   # shellcheck disable=SC2086
-  RUSTFLAGS="-C target-cpu=$target_cpu -C profile-use=$profdata -C llvm-args=-pgo-warn-missing-function" \
+  RUSTFLAGS="-C target-cpu=$target_cpu $extra_flags -C profile-use=$profdata -C llvm-args=-pgo-warn-missing-function" \
     cargo build --release $CARGO_FEATURES
 
   cp "$ROOT/target/release/spike" "$out_bin"
@@ -71,16 +72,21 @@ build_pgo_target() {
   echo ""
 }
 
-# Build generic -> avx2 -> native so target/release/spike remains native PGO at the end.
-build_pgo_target "generic" "x86-64"
-build_pgo_target "avx2"    "x86-64-v3"
-build_pgo_target "native"  "native"
+# Build generic -> avx2-nopext (Zen1/Zen2) -> avx2 -> native so target/release/spike remains native PGO.
+build_pgo_target "generic"     "x86-64"
+build_pgo_target "avx2-nopext" "x86-64-v3" "-C target-feature=-bmi2"
+build_pgo_target "avx2"        "x86-64-v3"
+build_pgo_target "native"      "native"
 
 echo "=================================================================="
 echo "Verifying perft-suite on portable binaries"
 echo "=================================================================="
 echo "--- Verifying dist/spike-generic ---"
 "$DIST_DIR/spike-generic" perft-suite
+
+echo ""
+echo "--- Verifying dist/spike-avx2-nopext ---"
+"$DIST_DIR/spike-avx2-nopext" perft-suite
 
 echo ""
 echo "--- Verifying dist/spike-avx2 ---"
@@ -90,4 +96,4 @@ echo ""
 echo "=================================================================="
 echo "Portable PGO build complete!"
 echo "=================================================================="
-ls -lh "$DIST_DIR/spike-native" "$DIST_DIR/spike-avx2" "$DIST_DIR/spike-generic"
+ls -lh "$DIST_DIR/spike-native" "$DIST_DIR/spike-avx2" "$DIST_DIR/spike-avx2-nopext" "$DIST_DIR/spike-generic"
