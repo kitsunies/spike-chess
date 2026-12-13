@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const ENGINE_NAME: &str = "Spike";
-pub const ENGINE_VERSION: &str = "0.8.0";
+pub const ENGINE_VERSION: &str = "0.9.8";
 
 const BENCH_FENS: &[&str] = &[
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
