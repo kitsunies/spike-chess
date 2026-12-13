@@ -468,9 +468,9 @@ impl Searcher {
         if m.is_promotion() {
             return match m.promo_piece() {
                 Piece::Queen => 1_500_000,
-                Piece::Knight => 1_400_000,
-                Piece::Rook => 1_300_000,
-                _ => 1_200_000,
+                Piece::Knight => 750_000,
+                Piece::Rook | Piece::Bishop => -100_000,
+                _ => -100_000,
             };
         }
         if m.is_capture() {
@@ -630,6 +630,17 @@ impl Searcher {
                 if !self.iter_best_move.is_null() && self.iter_best_score > best_score {
                     best_move = self.iter_best_move;
                     best_score = self.iter_best_score;
+                    if !self.limits.silent && self.thread_id == 0 {
+                        let elapsed = self.start_time.elapsed().as_millis();
+                        let nps = (self.nodes as u128 * 1000) / elapsed.max(1);
+                        println!(
+                            "info depth {depth} seldepth {} score cp {best_score} nodes {} nps {nps} hashfull {} time {elapsed} pv {}",
+                            self.seldepth,
+                            self.nodes,
+                            tt.hashfull_permille(),
+                            best_move.to_uci()
+                        );
+                    }
                 }
                 break;
             }
@@ -987,6 +998,7 @@ impl Searcher {
                 continue;
             }
             let is_quiet = !m.is_tactical();
+            let is_queen_promo = m.is_promotion() && m.promo_piece() == Piece::Queen;
 
             // Main-Search Pruning (LMP, Futility, Quiet & Capture SEE Pruning)
             if legal_count > 0 && best_score > -MATE_THRESHOLD && !in_check {
@@ -1007,7 +1019,7 @@ impl Searcher {
                     if !is_pv && depth <= 4 && scores[i] < -2048 * depth {
                         continue;
                     }
-                } else if depth <= 5 && !m.is_promotion() && !see_ge(board, m, -100 * depth) {
+                } else if depth <= 5 && !is_queen_promo && !see_ge(board, m, -100 * depth) {
                     continue;
                 }
             }
@@ -1039,6 +1051,9 @@ impl Searcher {
                         prev_move,
                     );
                     self.excluded_move[ply] = Move::NULL;
+                    if ply < MAX_PLY {
+                        self.pv_len[ply] = 0;
+                    }
                     if self.stop_flag {
                         return 0;
                     }
@@ -1062,6 +1077,14 @@ impl Searcher {
                 Piece::Pawn
             } else {
                 board.mailbox[m.to_sq()]
+            };
+            // Pre-compute quiet LMR history BEFORE make_search_move so pawn_hash & side match (L4).
+            let quiet_lmr_hist = if is_quiet {
+                self.history[board.side.index()][m.from_sq()][m.to_sq()]
+                    + self.get_conthist(ply, attacker, m.to_sq())
+                    + self.get_pawn_hist(board, attacker, m.to_sq())
+            } else {
+                0
             };
 
             if !self.make_search_move(board, m) {
@@ -1091,7 +1114,8 @@ impl Searcher {
                 );
             } else {
                 let mut r = 0;
-                if depth >= 3 && legal_count >= 3 && is_quiet && !in_check && !gives_check {
+                let lmr_eligible = is_quiet || (m.is_promotion() && !is_queen_promo && !m.is_capture());
+                if depth >= 3 && legal_count >= 3 && lmr_eligible && !in_check && !gives_check {
                     r = lmr_reduction(depth, legal_count);
                     if is_pv {
                         r -= 1;
@@ -1107,10 +1131,7 @@ impl Searcher {
                     if scores[i] >= 800_000 {
                         r -= 1;
                     }
-                    let hist = self.history[board.side.flip().index()][m.from_sq()][m.to_sq()]
-                        + self.get_conthist(ply, attacker, m.to_sq())
-                        + self.get_pawn_hist(board, attacker, m.to_sq());
-                    r -= (hist / 6000).clamp(-2, 2);
+                    r -= (quiet_lmr_hist / 6000).clamp(-2, 2);
                     r = r.clamp(0, new_depth.saturating_sub(1));
                 }
 

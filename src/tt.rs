@@ -147,6 +147,27 @@ impl TranspositionTable {
         let old = unpack_data(old_data);
 
         let same_pos = old_key == hash && old_data != 0;
+        // Preserve deep TT bounds when a shallow qsearch/low-depth store hits the same position (L5):
+        // refresh only the best move (if non-null) and age.
+        if same_pos && bound != BOUND_EXACT && (d as i32) + 4 < (old.depth as i32) {
+            let stored_move = if !best_move.is_null() {
+                best_move
+            } else {
+                old.best_move
+            };
+            let new_data = pack_data(
+                stored_move,
+                old.score,
+                old.static_eval,
+                old.depth,
+                old.bound,
+                cur_age,
+            );
+            slot.data.store(new_data, Ordering::Relaxed);
+            slot.key_xor_data.store(hash ^ new_data, Ordering::Relaxed);
+            return;
+        }
+
         let replace = old.bound == BOUND_NONE
             || old.age != cur_age
             || same_pos

@@ -1062,25 +1062,36 @@ def _save_pt_checkpoint(
     loss_power: float,
     target_k: float,
     schedule: str,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    scheduler: Optional[object] = None,
+    scaler: Optional[object] = None,
+    best_loss: Optional[float] = None,
 ) -> None:
     out_dir = os.path.dirname(os.path.abspath(path))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    torch.save(
-        {
-            "epoch": epoch,
-            "arch": model.arch,
-            "king_buckets": model.king_buckets,
-            "hidden_size": model.hidden_size,
-            "use_factorizer": model.use_factorizer,
-            "loss_power": loss_power,
-            "target_k": target_k,
-            "schedule": schedule,
-            "val_loss": val_loss,
-            "model": model.state_dict(),
-        },
-        path,
-    )
+    payload = {
+        "epoch": epoch,
+        "arch": model.arch,
+        "king_buckets": model.king_buckets,
+        "hidden_size": model.hidden_size,
+        "use_factorizer": model.use_factorizer,
+        "loss_power": loss_power,
+        "target_k": target_k,
+        "schedule": schedule,
+        "val_loss": val_loss,
+        "best_loss": best_loss if best_loss is not None else val_loss,
+        "model": model.state_dict(),
+    }
+    if optimizer is not None:
+        payload["optimizer"] = optimizer.state_dict()
+    if scheduler is not None and hasattr(scheduler, "state_dict"):
+        payload["scheduler"] = scheduler.state_dict()
+    if scaler is not None and hasattr(scaler, "state_dict"):
+        payload["scaler"] = scaler.state_dict()
+    tmp_path = path + ".tmp"
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
 
 
 # ---------------------------------------------------------------------------
@@ -1134,6 +1145,7 @@ def train_model(
     target_k: float = float(SCALE),
     fit_k: bool = False,
     resume_path: str = "",
+    resume_full: str = "",
     amp_mode: str = "auto",
     preload_gpu_mode: str = "auto",
     seed: int = 42,
@@ -1235,9 +1247,28 @@ def train_model(
 
     pre_decay_epoch = max(1, int(round(0.75 * epochs))) if (schedule == "wsd" and epochs >= 2) else 0
     best_loss = float("inf")
+    start_epoch = 1
+
+    if resume_full:
+        ckpt = torch.load(resume_full, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        if "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        best_loss = float(ckpt.get("best_loss", ckpt.get("val_loss", float("inf"))))
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        print(
+            f"[RESUME-FULL] Restored {resume_full} -> resuming at epoch {start_epoch}/{epochs} "
+            f"(best_val={best_loss:.6f})",
+            flush=True,
+        )
+
     t_start = time.perf_counter()
 
-    for epoch in range(1, epochs + 1):
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         ep_t0 = time.perf_counter()
         train_loss_sum = 0.0
@@ -1283,7 +1314,8 @@ def train_model(
         ep_dt = time.perf_counter() - ep_t0
         pos_per_sec = train_seen / max(ep_dt, 1e-9)
         elapsed = time.perf_counter() - t_start
-        eta = (elapsed / epoch) * (epochs - epoch)
+        done_this_run = max(1, epoch - start_epoch + 1)
+        eta = (elapsed / done_this_run) * (epochs - epoch)
         cur_lr = optimizer.param_groups[0]["lr"]
 
         marker = ""
@@ -1291,17 +1323,33 @@ def train_model(
             best_loss = val_loss
             export_nnue(model, out_path)
             if pt_path:
-                _save_pt_checkpoint(pt_path, model, epoch, val_loss, loss_power, target_k, schedule)
+                _save_pt_checkpoint(
+                    pt_path, model, epoch, val_loss, loss_power, target_k, schedule,
+                    optimizer=optimizer, scheduler=scheduler, scaler=scaler, best_loss=best_loss,
+                )
             marker = " *best*"
+
+        if pt_path:
+            latest_path = _derive_ckpt_path(pt_path, "latest")
+            _save_pt_checkpoint(
+                latest_path, model, epoch, val_loss, loss_power, target_k, schedule,
+                optimizer=optimizer, scheduler=scheduler, scaler=scaler, best_loss=best_loss,
+            )
 
         if pt_path and pre_decay_epoch > 0 and epoch == pre_decay_epoch:
             pre_path = _derive_ckpt_path(pt_path, "predecay")
-            _save_pt_checkpoint(pre_path, model, epoch, val_loss, loss_power, target_k, schedule)
+            _save_pt_checkpoint(
+                pre_path, model, epoch, val_loss, loss_power, target_k, schedule,
+                optimizer=optimizer, scheduler=scheduler, scaler=scaler, best_loss=best_loss,
+            )
             marker += " [predecay]"
 
         if pt_path and epoch == epochs:
             fin_path = _derive_ckpt_path(pt_path, "final")
-            _save_pt_checkpoint(fin_path, model, epoch, val_loss, loss_power, target_k, schedule)
+            _save_pt_checkpoint(
+                fin_path, model, epoch, val_loss, loss_power, target_k, schedule,
+                optimizer=optimizer, scheduler=scheduler, scaler=scaler, best_loss=best_loss,
+            )
 
         print(
             f"Epoch {epoch:3d}/{epochs:3d} | train={train_loss:.6f} | val={val_loss:.6f} "
@@ -1745,6 +1793,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Optional warm-start from existing .nnue (SPK3/SPK2/legacy) or .pt checkpoint",
     )
     ap.add_argument(
+        "--resume-full",
+        default="",
+        help="Resume exact epoch, optimizer, scheduler, and scaler from a crash-safe _latest.pt checkpoint",
+    )
+    ap.add_argument(
         "--max-samples",
         type=int,
         default=0,
@@ -1808,6 +1861,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         target_k=args.target_k,
         fit_k=args.fit_k,
         resume_path=args.resume,
+        resume_full=args.resume_full,
         amp_mode=args.amp,
         preload_gpu_mode=args.preload_gpu,
         seed=args.seed,

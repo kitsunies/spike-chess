@@ -248,6 +248,9 @@ pub fn run_datagen(games: usize, threads: usize, nodes_per_move: u64, seed: u64,
                         for (fen, cp) in &samples {
                             let _ = writeln!(guard, "{fen} | {cp} | {wdl:.1}");
                         }
+                        if (g_idx + 1) % 25 == 0 {
+                            let _ = guard.flush();
+                        }
                     }
                     let total =
                         positions_done.fetch_add(samples.len(), Ordering::Relaxed) + samples.len();
