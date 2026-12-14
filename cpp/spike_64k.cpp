@@ -471,8 +471,8 @@ i64 elms(){RT chrono::duration_cast<chrono::milliseconds>(Clk::now()-t0).count()
 bool chk_lim(){if(stop)RT 1;if(!(nodes&511)&&(nodes>=maxn||elms()>=hard)){stop=1;RT 1;}RT 0;}
 bool is_rep(const Board&b,int ply){
  if(b.insuff())RT 1;
- int lim=min<int>(b.hm,hlen),rp=0;
- for(int k=2;k<=lim;k+=2)if(hst[hlen-k]==b.h&&(++rp>=2||k<=ply))RT 1;
+ int lim=min<int>(b.hm,hlen-1),rp=0;
+ for(int k=2;k<=lim;k+=2)if(hst[hlen-1-k]==b.h&&(++rp>=2||k<=ply))RT 1;
  RT 0;
 }
 int raw_ev(const Board&b){int s=neval(b);RT b.hm>12?s*max(100,200-b.hm)/200:s;}
