@@ -517,7 +517,109 @@ AI bool is_rep(const Board&b,int ply){
  for(int k=2;k<=lim;k+=2)if(hst[hlen-1-k]==b.h&&(++rp>=2||k<=ply))RT 1;
  RT 0;
 }
+u8 kdw[49152],kdt[393216],krm[393216];
+int kque[393216];
+bool kdone=0;
+AI int kidx(int w,int b,int p,int s){RT(((w*64+b)*48+(((p>>3)-1)*8+(p&7))))*2+s;}
+AI int kpsq(int i){RT((((i>>3)+1)<<3)|(i&7));}
+AI int kbkm(int w,int b,int p){
+ int n=0;
+ for(u64 x=KA[b];x;){
+  int d=plsb(x);
+  if(d==w||((KA[w]>>d)&1))continue;
+  if(d==p||!((PA[0][p]>>d)&1))++n;
+ }
+ RT n;
+}
+AI bool kpromo(int w,int b,int p){
+ int q=p+8;
+ if(q==w||q==b)RT 0;
+ F(t,4){
+  u64 occ=B1(w)|B1(b)|B1(q);
+  u64 at=t==0?(ratt(q,occ)|batt(q,occ)):t==1?ratt(q,occ):t==2?NA[q]:batt(q,occ);
+  bool hs=0,cp=0;
+  for(u64 x=KA[b];x;){
+   int d=plsb(x);
+   if(d==w||((KA[w]>>d)&1))continue;
+   if(d==q){cp=hs=1;continue;}
+   if(!((at>>d)&1))hs=1;
+  }
+  if(!hs){if((at>>b)&1)RT 1;continue;}
+  if(t<2&&!cp)RT 1;
+ }
+ RT 0;
+}
+void kgen(){
+ if(kdone)return;
+ kdone=1;
+ int qh=0,qt=0;
+ auto mark=[&](int id,int nd){
+  if((kdw[id>>3]>>(id&7))&1)return;
+  kdw[id>>3]|=u8(1u<<(id&7));
+  kdt[id]=u8(nd);
+  kque[qt++]=id;
+ };
+ F(w,64)F(b,64)F(pi,48){
+  int p=kpsq(pi);
+  if(w==b||p==w||p==b||((KA[w]>>b)&1))continue;
+  F(s,2){
+   if(s==1&&((PA[0][p]>>b)&1))continue;
+   int id=kidx(w,b,p,s);
+   if(s==0){
+    int n=kbkm(w,b,p);
+    krm[id]=u8(n);
+    if(!n&&((PA[0][p]>>b)&1))mark(id,0);
+   }else if((p>>3)==6&&kpromo(w,b,p))mark(id,0);
+  }
+ }
+ while(qh<qt){
+  int id=kque[qh++],s=id&1,tmp=id>>1,pi=tmp%48;
+  tmp/=48;
+  int b=tmp%64,w=tmp/64,p=kpsq(pi),nd=kdt[id]+1;
+  if(s==0){
+   if(!((PA[0][p]>>b)&1)){
+    for(u64 x=KA[w];x;){
+     int wp=plsb(x);
+     if(wp==b||wp==p||((KA[b]>>wp)&1))continue;
+     mark(kidx(wp,b,p,1),nd);
+    }
+   }
+   int pp=p-8;
+   if((p>>3)>=2&&pp!=w&&pp!=b&&!((PA[0][pp]>>b)&1))mark(kidx(w,b,pp,1),nd);
+   if((p>>3)==3){
+    int p2=p-16,md=p-8;
+    if(p2!=w&&p2!=b&&md!=w&&md!=b&&!((PA[0][p2]>>b)&1))mark(kidx(w,b,p2,1),nd);
+   }
+  }else{
+   for(u64 x=KA[b];x;){
+    int bp=plsb(x);
+    if(bp==w||bp==p||((KA[w]>>bp)&1))continue;
+    int pid=kidx(w,bp,p,0);
+    if((kdw[pid>>3]>>(pid&7))&1)continue;
+    if(--krm[pid]==0)mark(pid,nd);
+   }
+  }
+ }
+}
+AI int kprobe(const Board&b,int&d){
+ d=0;
+ if(pcnt(b.all)!=3)RT 0;
+ u64 pw=b.bb[0][P]|b.bb[1][P];
+ if(!pw||(pw&(pw-1)))RT 0;
+ kgen();
+ int wk,bk,p,ps,stm;
+ if(b.bb[0][P]){ps=0;wk=b.ksq(0);bk=b.ksq(1);p=countr_zero(pw);stm=b.side==0;}
+ else{ps=1;wk=b.ksq(1)^56;bk=b.ksq(0)^56;p=countr_zero(pw)^56;stm=b.side==1;}
+ int id=kidx(wk,bk,p,stm);
+ if(!((kdw[id>>3]>>(id&7))&1))RT 1;
+ d=kdt[id];
+ if(int(b.hm)+d+1>=100)RT 0;
+ RT b.side==ps?2:3;
+}
 AI int raw_ev(const Board&b){
+ int kd=0,kr=kprobe(b,kd);
+ if(kr==1)RT 0;
+ if(kr>=2){int ws=CL(950-kd*10,300,950);RT kr==2?ws:-ws;}
  int s=neval(b),mat=pcnt(b.bb[0][N]|b.bb[1][N]|b.bb[0][BI]|b.bb[1][BI])*3+pcnt(b.bb[0][R]|b.bb[1][R])*5+pcnt(b.bb[0][Q]|b.bb[1][Q])*9;
  s=s*(700+mat*5)/1024;
  RT b.hm>12?s*max(100,200-int(b.hm))/200:s;
@@ -934,6 +1036,7 @@ int main(){
    string ms=muci(bm);
    if(inf||ip){pd=ms;pond=ip;}else cout<<"bestmove "<<ms<<endl;
   }EI(!pd.empty()&&(c=="stop"||(c=="ponderhit"&&pond))){cout<<"bestmove "<<pd<<endl;pd.clear();pond=0;}
+  EI(c=="kpk"){int d=0;int r=kprobe(b,d);cout<<"kpk "<<r<<" "<<d<<endl;}
   EI(c=="eval"){refresh(b);cerr<<"static eval: "<<neval(b)<<" cp"<<endl;}
   EI(c=="quit")break;
  }
