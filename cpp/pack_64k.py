@@ -3,19 +3,389 @@
 
 Reads cpp/spike_64k.cpp, strips unused fallback/arch branches and redundant
 whitespace while preserving 100% valid C++20 tokens, preprocessor lines, and
-raw string literals, embeds a Base91 SPKM Micro-NNUE weight string, verifies
+raw string literals, encodes a .spkm Micro-NNUE directly using Codec 4d
+(2D-Pred(avg) + RUNA/RUNB + Split(FT|FB+OW) + Direct Base93 rANS), verifies
 exact byte limit <= 64,000B (< 64 KB decimal & < 65,536B binary), compiles
-with exact `g++ -std=c++20 -O2 -Wall -Wextra`, and runs full UCI/low-clock checks.
+with exact `g++ -std=c++20 -O2 -Wall -Wextra`, and runs full UCI/low-clock
++ 19-FEN bit-exact 0cp NNUE parity checks.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
+
+import numpy as np
+
+
+# ---------------------------------------------------------------------------
+# Codec 4d: SPKM Loader + 2D-Pred(avg) + RUNA/RUNB + Split + Direct Base93 rANS
+# ---------------------------------------------------------------------------
+def _b93_c1(v: int) -> str:
+    assert 0 <= v < 93, f"b93 c1 out of range: {v}"
+    return chr(33 + v)
+
+
+def _b93_c2(v: int) -> str:
+    assert 0 <= v < 93 * 93, f"b93 c2 out of range: {v}"
+    return chr(33 + v // 93) + chr(33 + v % 93)
+
+
+def _b93_c5(v: int) -> str:
+    assert 0 <= v < 93 ** 5, f"b93 c5 out of range: {v}"
+    out = []
+    for _ in range(5):
+        out.append(chr(33 + (v % 93)))
+        v //= 93
+    return "".join(reversed(out))
+
+
+def load_spkm(path: str) -> dict[str, object]:
+    """Decode a .spkm file into exact quantized symbol arrays (before *sft / *sout)."""
+    buf = open(path, "rb").read()
+    magic, flags, kb, H, qa, qb, sft, sout, sc, ns = struct.unpack_from("<4sBBHBBBBHH", buf, 0)
+    assert magic == b"SPKM", f"Bad SPKM magic: {magic!r}"
+    pw = (flags & 1) != 0
+    df = (flags & 2) != 0
+    pos = 16
+    lens = list(buf[pos : pos + ns])
+    pos += ns
+    (sb,) = struct.unpack_from("<h", buf, pos)
+    pos += 2
+    ob = list(struct.unpack_from("<8i", buf, pos))
+    pos += 32
+
+    cnt = [0] * 16
+    for l in lens:
+        if 1 <= l <= 15:
+            cnt[l] += 1
+    fc, fs = [0] * 16, [0] * 16
+    code, ix = 0, 0
+    for l in range(1, 16):
+        fc[l], fs[l] = code, ix
+        ix += cnt[l]
+        code = (code + cnt[l]) << 1
+    sy, of = [0] * ix, list(fs)
+    for s, l in enumerate(lens):
+        if 1 <= l <= 15:
+            sy[of[l]] = s
+            of[l] += 1
+
+    bp, be = pos * 8, len(buf) * 8
+
+    def dec_sym() -> int:
+        nonlocal bp
+        c = 0
+        for l in range(1, 16):
+            if bp >= be:
+                return 0
+            c = (c << 1) | ((buf[bp >> 3] >> (7 - (bp & 7))) & 1)
+            bp += 1
+            d = c - fc[l]
+            if 0 <= d < cnt[l]:
+                return sy[fs[l] + d]
+        return 0
+
+    oi = H if pw else 2 * H
+    if df and kb > 1:
+        sh = np.array([dec_sym() + sb for _ in range(768 * H)], dtype=np.int32)
+        ft = np.empty((kb, 768 * H), dtype=np.int32)
+        for bk in range(kb):
+            delta = np.array([dec_sym() + sb for _ in range(768 * H)], dtype=np.int32)
+            ft[bk] = sh + delta
+    else:
+        ft = np.array([dec_sym() + sb for _ in range(kb * 768 * H)], dtype=np.int32).reshape(kb, 768 * H)
+
+    fb = np.array([dec_sym() + sb for _ in range(H)], dtype=np.int32)
+    ow = np.array([dec_sym() + sb for _ in range(8 * oi)], dtype=np.int32)
+    return {
+        "flags": flags,
+        "pw": pw,
+        "df": df,
+        "kb": kb,
+        "H": H,
+        "qa": qa,
+        "qb": qb,
+        "sft": sft,
+        "sout": sout,
+        "sc": sc,
+        "ob": ob,
+        "ft_syms": ft,   # shape (kb, 768*H), exact int32 before *sft
+        "fb_syms": fb,   # shape (H,), exact int32 before *sft
+        "ow_syms": ow,   # shape (8*oi,), exact int32 before *sout
+    }
+
+
+def _pred2d_avg_encode(ft_syms: np.ndarray, H: int) -> np.ndarray:
+    """Transpose FT (kb, 768*H) -> (kb, H, 12, 8, 8) and apply 2D avg predictor."""
+    kb = ft_syms.shape[0]
+    ft_3d = ft_syms.reshape(kb, 12, 64, H)
+    arr = np.transpose(ft_3d, (0, 3, 1, 2)).reshape(kb, H, 12, 8, 8)
+    res = np.empty_like(arr)
+    for r in range(8):
+        for f in range(8):
+            if r == 0 and f == 0:
+                p = 0
+            elif r == 0:
+                p = arr[:, :, :, r, f - 1]
+            elif f == 0:
+                p = arr[:, :, :, r - 1, f]
+            else:
+                p = (arr[:, :, :, r, f - 1] + arr[:, :, :, r - 1, f]) >> 1
+            res[:, :, :, r, f] = arr[:, :, :, r, f] - p
+    return res.reshape(-1)
+
+
+def _rle_runa_runb_encode(signed_syms: np.ndarray) -> tuple[list[int], int, int]:
+    nz = signed_syms[signed_syms != 0]
+    smin = int(nz.min()) if len(nz) else -1
+    smax = int(nz.max()) if len(nz) else 1
+    num_syms = (smax - smin + 1) + 2
+    out: list[int] = []
+    zrun = 0
+    for v in signed_syms.tolist():
+        if v == 0:
+            zrun += 1
+        else:
+            if zrun > 0:
+                r = zrun
+                while r > 0:
+                    r -= 1
+                    out.append(r & 1)
+                    r >>= 1
+                zrun = 0
+            out.append(v - smin + 2)
+    if zrun > 0:
+        r = zrun
+        while r > 0:
+            r -= 1
+            out.append(r & 1)
+            r >>= 1
+        # Append 1 sentinel non-RUNA symbol so C++ dec() terminates its trailing zero-run
+        # lookahead loop at the exact end of the rANS stream without reading into the next stream.
+        out.append(2)
+    return out, smin, num_syms
+
+
+def _quantize_freqs_rans(counts: list[int], scale_bits: int = 12) -> list[int]:
+    M = 1 << scale_bits
+    total = sum(counts)
+    n = len(counts)
+    scaled = [0] * n
+    active = [i for i, c in enumerate(counts) if c > 0]
+    assert len(active) <= M
+    for i in active:
+        scaled[i] = max(1, int(round(counts[i] * M / total)))
+    diff = M - sum(scaled)
+    if diff > 0:
+        for _ in range(diff):
+            best_i = max(active, key=lambda i: counts[i] * math.log((scaled[i] + 1) / scaled[i]))
+            scaled[best_i] += 1
+    elif diff < 0:
+        for _ in range(-diff):
+            cands = [i for i in active if scaled[i] > 1]
+            best_i = min(cands, key=lambda i: counts[i] * math.log(scaled[i] / (scaled[i] - 1)))
+            scaled[best_i] -= 1
+    assert sum(scaled) == M
+    return scaled
+
+
+def _rans_encode_b93(syms: list[int], freqs: list[int], scale_bits: int = 12) -> tuple[list[int], int]:
+    M = 1 << scale_bits
+    L = 1 << 23
+    cum = [0] * (len(freqs) + 1)
+    for i, f in enumerate(freqs):
+        cum[i + 1] = cum[i] + f
+    x = L
+    digits: list[int] = []
+    l_div_m = L >> scale_bits
+    for s in reversed(syms):
+        f_s = freqs[s]
+        x_max = l_div_m * 93 * f_s
+        while x >= x_max:
+            digits.append(x % 93)
+            x //= 93
+        x = (x // f_s) * M + (x % f_s) + cum[s]
+    digits.reverse()
+    return digits, x
+
+
+def _encode_rans_stream_b93(signed_syms: np.ndarray) -> str:
+    stream, smin, ns = _rle_runa_runb_encode(signed_syms)
+    assert -4096 <= smin < 93 * 93 - 4096, f"smin out of range: {smin}"
+    assert ns <= 2048, f"ns exceeds C++ table limit 2048: {ns}"
+    counts = [0] * ns
+    for s in stream:
+        counts[s] += 1
+    freqs = _quantize_freqs_rans(counts, 12)
+    digits, init_x = _rans_encode_b93(stream, freqs, 12)
+    out = [_b93_c2(smin + 4096), _b93_c2(ns)]
+    for f in freqs:
+        if f < 46:
+            out.append(_b93_c1(f))
+        else:
+            out.append(_b93_c1(46 + f // 93))
+            out.append(_b93_c1(f % 93))
+    out.append(_b93_c5(init_x))
+    out.append("".join(chr(33 + d) for d in digits))
+    return "".join(out)
+
+
+def encode_spkm_codec4d(m: dict[str, object]) -> str:
+    """Encode loaded SPKM model into Direct Base93 Codec 4d string and self-verify bit-exact."""
+    pw = bool(m["pw"])
+    kb = int(m["kb"])
+    H = int(m["H"])
+    qa = int(m["qa"])
+    qb = int(m["qb"])
+    sft = int(m["sft"])
+    sout = int(m["sout"])
+    sc = int(m["sc"])
+    ob: list[int] = m["ob"]  # type: ignore[assignment]
+    ft_orig: np.ndarray = m["ft_syms"]  # type: ignore[assignment]
+    fb_orig: np.ndarray = m["fb_syms"]  # type: ignore[assignment]
+    ow_orig: np.ndarray = m["ow_syms"]  # type: ignore[assignment]
+
+    # Store bk0 and (bk - bk0) for bk >= 1 so C++ needs only a 1-line multi-bucket add!
+    ft_enc = ft_orig.copy()
+    for bk in range(1, kb):
+        ft_enc[bk] = ft_orig[bk] - ft_orig[0]
+
+    p_ft = _pred2d_avg_encode(ft_enc, H)
+    rest = np.concatenate([fb_orig, ow_orig])
+
+    hdr = [
+        _b93_c1(1 if pw else 0),
+        _b93_c1(kb),
+        _b93_c2(H),
+        _b93_c2(qa),
+        _b93_c2(qb),
+        _b93_c1(sft),
+        _b93_c1(sout),
+        _b93_c2(sc),
+    ]
+    for v in ob:
+        hdr.append(_b93_c5(v + 1000000000))
+
+    payload = "".join(hdr) + _encode_rans_stream_b93(p_ft) + _encode_rans_stream_b93(rest)
+    assert all(33 <= ord(c) <= 125 for c in payload), "Payload contains non-Base93 char"
+    assert ')~"' not in payload, "Payload contains raw string delimiter"
+
+    # Bit-exact self-verification mirroring C++ nload() line-for-line
+    p_idx = 0
+    plen = len(payload)
+
+    def r1() -> int:
+        nonlocal p_idx
+        while p_idx < plen and ord(payload[p_idx]) <= 32:
+            p_idx += 1
+        if p_idx >= plen:
+            return 0
+        v = ord(payload[p_idx]) - 33
+        p_idx += 1
+        return v
+
+    def r2() -> int:
+        return r1() * 93 + r1()
+
+    def r4() -> int:
+        v = 0
+        for _ in range(5):
+            v = v * 93 + r1()
+        return v
+
+    assert (r1() & 1) == (1 if pw else 0)
+    assert r1() == kb and r2() == H and r2() == qa and r2() == qb
+    assert r1() == sft and r1() == sout and r2() == sc
+    for i in range(8):
+        assert r4() - 1000000000 == ob[i]
+
+    sb = 0
+    fr = [0] * 2048
+    cm = [0] * 2049
+    lt = [0] * 4096
+    zr = 0
+    nx = -1
+    x = 0
+
+    def init_s() -> None:
+        nonlocal sb, zr, nx, x
+        sb = r2() - 4096
+        ns = r2()
+        cm[0] = 0
+        zr = 0
+        nx = -1
+        for s in range(ns):
+            f = r1()
+            if f >= 46:
+                f = (f - 46) * 93 + r1()
+            fr[s] = f
+            cm[s + 1] = cm[s] + f
+            for k in range(cm[s], cm[s + 1]):
+                lt[k] = s
+        x = r4()
+
+    def rs() -> int:
+        nonlocal x
+        sl = x & 4095
+        s = lt[sl]
+        x = fr[s] * (x >> 12) + (sl - cm[s])
+        while x < (1 << 23):
+            x = x * 93 + r1()
+        return s
+
+    def dec() -> int:
+        nonlocal zr, nx
+        if zr:
+            zr -= 1
+            return 0
+        s = nx if nx >= 0 else rs()
+        nx = -1
+        if s < 2:
+            pw_ = 1
+            while s < 2:
+                zr += (s + 1) * pw_
+                pw_ <<= 1
+                s = rs()
+            nx = s
+            zr -= 1
+            return 0
+        return s - 2 + sb
+
+    init_s()
+    ft_rec = np.zeros((kb, 768 * H), dtype=np.int32)
+    for bk in range(kb):
+        for h in range(H):
+            for pc in range(12):
+                g = [[0] * 8 for _ in range(8)]
+                for r in range(8):
+                    for f in range(8):
+                        if (r | f) == 0:
+                            pr = 0
+                        elif r == 0:
+                            pr = g[0][f - 1]
+                        elif f == 0:
+                            pr = g[r - 1][0]
+                        else:
+                            pr = (g[r][f - 1] + g[r - 1][f]) >> 1
+                        g[r][f] = pr + dec()
+                        ft_rec[bk, (pc * 64 + r * 8 + f) * H + h] = g[r][f]
+    for bk in range(1, kb):
+        ft_rec[bk] += ft_rec[0]
+    init_s()
+    fb_rec = np.array([dec() for _ in range(H)], dtype=np.int32)
+    ow_rec = np.array([dec() for _ in range(len(ow_orig))], dtype=np.int32)
+    assert p_idx == plen, f"Decoder did not consume exact payload: {p_idx} != {plen}"
+    assert np.array_equal(ft_rec, ft_orig), "FT round-trip mismatch!"
+    assert np.array_equal(fb_rec, fb_orig), "FB round-trip mismatch!"
+    assert np.array_equal(ow_rec, ow_orig), "OW round-trip mismatch!"
+    return payload
 
 
 def strip_block(src: str, tag: str) -> str:
@@ -183,6 +553,7 @@ def minify_cpp(code: str) -> str:
         ("static", "ST_"),
         ("return", "RT"),
         ("cout", "CO"),
+        ("for", "FR"),
     ]
     # Also alias short integer types via `using` / `#define`
     type_map: dict[str, str] = {
@@ -210,7 +581,7 @@ def minify_cpp(code: str) -> str:
         "ksq", "att", "fen", "make", "clr", "put", "rem", "gen", "pick", "eval",
         "push", "pop", "nload", "nfi", "nfw", "nfb", "now_", "nob", "non", "npw",
         "nkb", "nqa", "nqb", "nsc", "cap_p", "mfl", "mpr", "ref_s", "eval_fb",
-        "nst", "nsp", "npush", "npop", "neval", "tte", "ttmk", "ttag", "tt_rs", "tt_cl", "ph_",
+        "nst", "nsp", "npush", "npop", "neval", "tte", "ttmk", "ttag", "ggen", "tt_rs", "tt_cl", "ph_",
         "mask", "age", "key", "sel", "stop", "sil", "hst", "pvl", "evs", "mto",
         "isc", "ibm", "kil", "cmv", "chi", "ch1", "phi", "npc", "cc1", "cc2",
         "raw", "sev", "imp", "ext", "bon", "lok", "fpb", "ttc", "stab", "psc",
@@ -219,6 +590,7 @@ def minify_cpp(code: str) -> str:
         "FCN", "FCB", "FCR", "FCQ", "hv3", "s2tt", "sftt", "uh16", "gch", "uch",
         "gph", "uph", "asc", "apw", "scl", "stm", "thr", "emp", "own", "opp",
         "prm", "sft", "sout", "cnt", "dec", "sum", "lim", "ret", "mt_",
+        "init_s", "nsa", "nsab", "bb", "bt", "sq", "us", "sc", "nb", "mt", "al",
     ]
     # Deduplicate preserving order
     seen_u: set[str] = set()
@@ -361,7 +733,96 @@ def minify_cpp(code: str) -> str:
     return res
 
 
-def verify_binary(bin_path: str) -> None:
+def _cdiv(a: int, b: int) -> int:
+    return -((-a) // b) if a < 0 else a // b
+
+
+def verify_spkm_parity(bin_path: str, m: dict[str, object]) -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    train_dir = os.path.join(repo_root, "train")
+    if train_dir not in sys.path:
+        sys.path.insert(0, train_dir)
+    import verify_nnue  # type: ignore
+
+    pw = bool(m["pw"])
+    kb = int(m["kb"])
+    H = int(m["H"])
+    qa = int(m["qa"])
+    qb = int(m["qb"])
+    sft = int(m["sft"])
+    sout = int(m["sout"])
+    sc = int(m["sc"])
+    ob_arr: list[int] = m["ob"]  # type: ignore[assignment]
+    fw = (m["ft_syms"].reshape(-1) * sft).tolist()  # type: ignore[union-attr]
+    fb = (m["fb_syms"] * sft).tolist()  # type: ignore[union-attr]
+    ow = (m["ow_syms"] * sout).tolist()  # type: ignore[union-attr]
+
+    def kbuk(k: int, s: int) -> int:
+        if kb <= 1:
+            return 0
+        rk = (k ^ 56) if s else k
+        r, f = rk >> 3, rk & 7
+        if kb == 2:
+            return 1 if r >= 2 else 0
+        if f >= 4:
+            f = 7 - f
+        return (1 if f >= 2 else 0) if r < 2 else (2 if r < 4 else 3)
+
+    def eval_fen(fen: str) -> int:
+        parts = fen.split()
+        side = 0 if parts[1] == "w" else 1
+        pcs, ksq, r, f = [], [0, 0], 7, 0
+        pmap = {"p": 0, "n": 1, "b": 2, "r": 3, "q": 4, "k": 5}
+        for ch in parts[0]:
+            if ch == "/":
+                r -= 1
+                f = 0
+            elif ch.isdigit():
+                f += int(ch)
+            else:
+                c, p, sq = (0 if ch.isupper() else 1), pmap[ch.lower()], r * 8 + f
+                pcs.append((c, p, sq))
+                if p == 5:
+                    ksq[c] = sq
+                f += 1
+        acc = [list(fb), list(fb)]
+        for s in (0, 1):
+            k = ksq[s]
+            bk = kbuk(k, s)
+            mir = 7 if (k & 7) >= 4 else 0
+            for c, p, sq in pcs:
+                rsq = (sq if s == 0 else (sq ^ 56)) ^ mir
+                idx = (bk * 768 + (0 if c == s else 1) * 384 + p * 64 + rsq) * H
+                a = acc[s]
+                for i in range(H):
+                    a[i] += fw[idx + i]
+        u = [max(0, min(qa, v)) for v in acc[side]]
+        t = [max(0, min(qa, v)) for v in acc[side ^ 1]]
+        ob = max(0, min(7, (len(pcs) - 2) // 4))
+        if pw:
+            hf = H // 2
+            base = ob * H
+            s_val = sum(u[i] * u[hf + i] * ow[base + i] + t[i] * t[hf + i] * ow[base + hf + i] for i in range(hf))
+        else:
+            base = ob * (2 * H)
+            s_val = sum(u[i] * u[i] * ow[base + i] + t[i] * t[i] * ow[base + H + i] for i in range(H))
+        return _cdiv((_cdiv(s_val, qa) + ob_arr[ob]) * sc, qa * qb)
+
+    cmds = ["uci", "isready"]
+    for _, fen in verify_nnue.TEST_FENS:
+        cmds.append(f"position fen {fen}")
+        cmds.append("eval")
+    cmds.append("quit")
+    out = subprocess.check_output([bin_path], input="\n".join(cmds) + "\n", text=True)
+    evals = [int(mx.group(1)) for mx in re.finditer(r"static eval:\s*(-?\d+)\s*cp", out)]
+    assert len(evals) == len(verify_nnue.TEST_FENS), f"Got {len(evals)} evals, expected {len(verify_nnue.TEST_FENS)}"
+    for (name, fen), got in zip(verify_nnue.TEST_FENS, evals):
+        exp = eval_fen(fen)
+        assert got == exp, f"NNUE parity FAIL on {name}: got={got} exp={exp}"
+    print(f"  [PASS] NNUE parity: {len(evals)}/{len(verify_nnue.TEST_FENS)} FENs 0 cp exact!")
+
+
+def verify_binary(bin_path: str, spkm_model: dict[str, object] | None = None) -> None:
     p = subprocess.Popen(
         [bin_path],
         stdin=subprocess.PIPE,
@@ -412,6 +873,14 @@ def verify_binary(bin_path: str) -> None:
     assert dt0 < 45, f"50ms panic clock slow: {dt0:.1f}ms"
     print(f"  [PASS] 50ms panic clock: {dt0:.1f}ms -> {lines[-1]}")
 
+    send("position fen 6k1/8/8/8/8/8/6pP/4r2K w - - 0 1")
+    t0 = time.monotonic()
+    send("go wtime 9500 btime 9500 winc 100 binc 100")
+    lines = read_until(lambda s: s.startswith("bestmove "))
+    dt1 = (time.monotonic() - t0) * 1000
+    assert dt1 < 25 and lines[-1] == "bestmove h1g2", f"1-legal-move slow or wrong: {dt1:.1f}ms {lines[-1]}"
+    print(f"  [PASS] 1-legal-move instant: {dt1:.2f}ms -> {lines[-1]}")
+
     send("position startpos")
     send("go searchmoves a2a3 h2h3 movetime 60")
     lines = read_until(lambda s: s.startswith("bestmove "))
@@ -432,14 +901,17 @@ def verify_binary(bin_path: str) -> None:
 
     send("quit")
     p.wait(timeout=3)
+    if spkm_model is not None:
+        verify_spkm_parity(bin_path, spkm_model)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Pack Spike-64K single-file <=64KB C++20 submission")
     ap.add_argument("--src", default="cpp/spike_64k.cpp")
-    ap.add_argument("--b91", default="", help="Optional Base91 SPKM weight file")
-    ap.add_argument("--arch", choices=["screlu", "pairwise", "both"], default="screlu")
-    ap.add_argument("--kb", choices=["1", "multi"], default="multi")
+    ap.add_argument("--spkm", default="", help="Micro-NNUE .spkm weight file (encoded with Codec 4d Direct Base93 rANS)")
+    ap.add_argument("--b91", default="", help="Optional weights file (.spkm auto-detected, or pre-encoded Base93 string)")
+    ap.add_argument("--arch", choices=["auto", "screlu", "pairwise", "both"], default="auto")
+    ap.add_argument("--kb", choices=["auto", "1", "multi"], default="auto")
     ap.add_argument("--keep-fallback", action="store_true")
     ap.add_argument("--no-minify", action="store_true")
     ap.add_argument("--out", default="cpp/spike_submit.cpp")
@@ -448,17 +920,32 @@ def main() -> int:
     args = ap.parse_args()
 
     src = open(args.src, "r", encoding="utf-8").read()
-    b91 = open(args.b91, "r", encoding="utf-8").read().strip() if args.b91 else ""
+    weights_path = args.spkm or args.b91
+    spkm_model: dict[str, object] | None = None
+    payload = ""
+    if weights_path:
+        if weights_path.endswith(".spkm") or args.spkm:
+            spkm_model = load_spkm(weights_path)
+            payload = encode_spkm_codec4d(spkm_model)
+        else:
+            payload = open(weights_path, "r", encoding="utf-8").read().strip()
 
-    if not args.keep_fallback and b91:
+    arch = args.arch
+    if arch == "auto":
+        arch = ("pairwise" if spkm_model["pw"] else "screlu") if spkm_model else "screlu"
+    kb_mode = args.kb
+    if kb_mode == "auto":
+        kb_mode = ("1" if int(spkm_model["kb"]) == 1 else "multi") if spkm_model else "multi"
+
+    if not args.keep_fallback and payload:
         src = strip_block(src, "FB")
         src = strip_block(src, "FB_CALL")
-    if args.kb == "1":
+    if kb_mode == "1":
         src = strip_block(src, "KB_MULTI")
-    if args.arch == "screlu":
+    if arch == "screlu":
         src = strip_block(src, "PW")
         src = strip_block(src, "PW_CALL")
-    elif args.arch == "pairwise":
+    elif arch == "pairwise":
         src = strip_block(src, "SCRELU")
         src = strip_block(src, "SCRELU_CALL")
         src = re.sub(r"if\(npw\)\{", "{", src)
@@ -468,10 +955,10 @@ def main() -> int:
     if not args.no_minify:
         compacted = minify_cpp(compacted)
     code_bytes = len(compacted.encode("utf-8"))
-    if b91:
+    if payload:
         compacted, cnt = re.subn(
             r'(?:const|O) char\*ND=R"~\([^)]*\)~";',
-            lambda _: f'O char*ND=R"~({b91})~";' if not args.no_minify else f'const char*ND=R"~({b91})~";',
+            lambda _: f'O char*ND=R"~({payload})~";' if not args.no_minify else f'const char*ND=R"~({payload})~";',
             compacted,
             count=1,
         )
@@ -482,8 +969,8 @@ def main() -> int:
         f.write(compacted)
 
     print(
-        f"Packed {args.out}: code={code_bytes:,}B + weights={len(b91):,}B = {total_bytes:,}B "
-        f"(limit={args.max_bytes:,}B, headroom={args.max_bytes - total_bytes:+,}B)"
+        f"Packed {args.out}: code={code_bytes:,}B + weights={len(payload):,}B = {total_bytes:,}B "
+        f"(arch={arch}, kb={kb_mode}, limit={args.max_bytes:,}B, headroom={args.max_bytes - total_bytes:+,}B)"
     )
     if total_bytes > args.max_bytes:
         print(f"ERROR: Exceeds byte limit by {total_bytes - args.max_bytes} bytes!", file=sys.stderr)
@@ -496,7 +983,7 @@ def main() -> int:
                 ["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wno-misleading-indentation", args.out, "-o", bin_path],
                 check=True,
             )
-            verify_binary(bin_path)
+            verify_binary(bin_path, spkm_model)
             # Also verify plain exact tournament command `g++ -std=c++20 -O2` compiles cleanly!
             subprocess.run(["g++", "-std=c++20", "-O2", args.out, "-o", bin_path], check=True)
             print("[PASS] Exact tournament compile `g++ -std=c++20 -O2` succeeded cleanly!")
