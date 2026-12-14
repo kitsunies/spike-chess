@@ -242,7 +242,7 @@ ae"info depth "<<f<<" seldepth "<<aU<<" score ";b(abs(B)>=M){a L=(ba-abs(B)+1)/2
 b(G>=80)x*=1.45;
 b(H>=a7(aG,O(aF*x)))a4
 }b(B>=M&&f>=6)a4}g h;}a main(){ios::sync_with_stdio(0);cin.tie(0);d0();cR();S c,Z;c.bw(cb);ar<j>M{c.q},ag;n V=1,X=0,G=0;ab ap,E;a8(getline(cin,ap)){istringstream aO(ap);ar<ab>i;s(ab aw;aO>>aw;)i.aZ(std::move(aw));b(i.b0)D a y=i.aT;z ab&k=i[0];
-b(k=="uci")ae"id name Spike-64K\nid author Spike Team\noption name Hash type spin default 256 min 1 max 896\noption name Contempt type spin default 15 min -100 max 100\nuciok" aM
+b(k=="uci")ae"id name Spike-64K\nid author Spike Team\noption name Hash type spin default 512 min 1 max 896\noption name Contempt type spin default 15 min -100 max 100\nuciok" aM
 r(k=="isready"){ci();ae"readyok" aM}
 r(k=="ucinewgame"){cS();c.bw(cb);M={c.q};V=1;X=0;E.clear();G=0;}
 r(k=="setoption"&&y>=5&&i[1]=="name"&&i[3]=="value"){

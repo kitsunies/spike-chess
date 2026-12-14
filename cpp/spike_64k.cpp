@@ -976,7 +976,7 @@ int main(){
   istringstream ss(ln);vector<string>tk;for(string w;ss>>w;)tk.push_back(std::move(w));
   if(tk.empty())continue;
   int n=tk.size();const string&c=tk[0];
-  if(c=="uci")cout<<"id name Spike-64K\nid author Spike Team\noption name Hash type spin default 256 min 1 max 896\noption name Contempt type spin default 15 min -100 max 100\nuciok"<<endl;
+  if(c=="uci")cout<<"id name Spike-64K\nid author Spike Team\noption name Hash type spin default 512 min 1 max 896\noption name Contempt type spin default 15 min -100 max 100\nuciok"<<endl;
   EI(c=="isready"){tt_en();cout<<"readyok"<<endl;}
   EI(c=="ucinewgame"){reset();b.fen(SP);gh={b.h};bok=1;hl=0;pd.clear();pond=0;}
   EI(c=="setoption"&&n>=5&&tk[1]=="name"&&tk[3]=="value"){
