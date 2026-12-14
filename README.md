@@ -8,6 +8,8 @@ one CPU core, 1 GB RAM.
 
 Current file: `cpp/spike_submit.cpp` (61,072 bytes).
 
+**What ships:** only `cpp/spike_submit.cpp`. The runner compiles that one file with `g++ -O2` and runs the resulting binary; nothing else in this repository reaches the tournament box. Python appears only in offline tooling (`tools/`, `train/`): training, packing a new submission, and protocol checks. None of it runs at game time, so none of it costs search speed. Runtime speed is the C++ binary alone.
+
 ## Build and run
 
 ```bash
@@ -28,7 +30,7 @@ go wtime 10000 btime 10000 winc 100 binc 100
 Protocol self-check (stdout purity, low-clock answers, draw handling):
 
 ```bash
-python3 cpp/check_uci.py ./spike-64k
+python3 tools/check_uci.py ./spike-64k
 ```
 
 ## What is inside
@@ -78,14 +80,15 @@ python3 train/train_micro_nnue.py --data corpus.spkd --hidden 96 --out-bin net.s
 
 # 2. Pack template + weights into the single submission file (verifies byte cap,
 #    strict-UCI/low-clock behaviour, and NNUE parity)
-python3 cpp/pack_64k.py --spkm net.spkm --out cpp/spike_submit.cpp --verify
+python3 tools/pack_64k.py --spkm net.spkm --out cpp/spike_submit.cpp --verify
 ```
 
 Supporting pieces:
 
 - `cpp/spike_64k.cpp` - readable engine template the packer minifies.
-- `cpp/pack_64k.py` - lexer-safe packer/minifier + rANS/Base94 weight codec.
+- `tools/pack_64k.py` - lexer-safe packer/minifier + rANS/Base94 weight codec (offline only).
 - `cpp/check_ordering.cpp` - ordering unit checks against the template.
+- `tools/check_uci.py` - strict UCI stdout / low-clock checker for built binaries.
 - `train/train_spk2_gpu.py` - large SPK2/SPK3 teacher trainer used to label
   training corpora.
 - `train/mix_spkd.py`, `train/pack_lichess.py` - corpus mixing and
@@ -97,12 +100,13 @@ GBs). The bot needs nothing beyond `cpp/spike_submit.cpp`.
 ## Repository layout
 
 ```
-cpp/
+cpp/   (C++ sources; spike_submit.cpp is the shipped bot)
   spike_submit.cpp   the bot, as submitted (61,072 bytes)
   spike_64k.cpp      readable template the packer transforms
+  check_ordering.cpp move-ordering unit checks
+tools/   (offline Python only: packing + protocol checks, never shipped)
   pack_64k.py        packer + weight codec + internal verification
   check_uci.py       UCI protocol / low-clock checker
-  check_ordering.cpp move-ordering unit checks
 train/
   train_micro_nnue.py  micro-NNUE trainer (QAT + packing)
   train_spk2_gpu.py    large teacher-net trainer

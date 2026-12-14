@@ -1,7 +1,7 @@
 """Check a compiled Spike-64K candidate in a single reused UCI process.
 
     g++ -std=c++20 -O2 cpp/spike_submit.cpp -o "$TMPDIR/spike"
-    python3 cpp/check_uci.py "$TMPDIR/spike"
+    python3 tools/check_uci.py "$TMPDIR/spike"
 """
 
 import argparse
