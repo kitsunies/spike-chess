@@ -149,15 +149,216 @@ def compact_cpp(src: str) -> str:
                     cur_buf = ""
                 final_lines.append(cl)
                 continue
-            # Start new line when current line exceeds 400 chars (keeps -Wmisleading-indentation clean too!)
-            if cur_buf and len(cur_buf) + len(cl) > 400:
-                final_lines.append(cur_buf)
-                cur_buf = cl
-            else:
-                cur_buf = safe_join(cur_buf, cl)
+            cur_buf = safe_join(cur_buf, cl)
     if cur_buf:
         final_lines.append(cur_buf)
     return "\n".join(final_lines) + "\n"
+
+
+def minify_cpp(code: str) -> str:
+    """Lexer-safe macro + identifier minification (outside preprocessor & string literals)."""
+    # 1) Macro aliases injected right after `using namespace std;` (never affects stdlib headers)
+    # Only use 1-2 char names guaranteed unused in cpp/spike_64k.cpp
+    macro_map: list[tuple[str, str]] = [
+        ("int", "I"),
+        ("const", "O"),
+        ("constexpr", "O"),
+        ("else", "Y"),
+        ("bool", "L"),
+        ("void", "D"),
+        ("string", "S"),
+        ("continue", "X"),
+        ("break", "BK"),
+        ("while", "WH"),
+        ("auto", "AU"),
+        ("vector", "VC"),
+        ("struct", "SR"),
+        ("push_back", "PB"),
+        ("countr_zero", "CZ"),
+        ("popcount", "PC"),
+        ("memcpy", "MC"),
+        ("memset", "MS"),
+        ("memcmp", "MP_"),
+        ("istringstream", "IS"),
+        ("static", "ST_"),
+        ("return", "RT"),
+        ("cout", "CO"),
+    ]
+    # Also alias short integer types via `using` / `#define`
+    type_map: dict[str, str] = {
+        "u64": "U",
+        "size_t": "U",
+        "u16": "M",
+        "i16": "J",
+        "i64": "G",
+        "Board": "g",
+    }
+    const_inline: dict[str, str] = {
+        "P": "0", "N": "1", "BI": "2", "R": "3", "Q": "4", "K": "5", "NO": "6",
+        "FQ": "0", "FD": "1", "FK": "2", "FQC": "3", "FC": "4", "FE": "5",
+    }
+
+    # Explicit list of our own 3+ char identifiers safe to rename to 2-char names
+    user_idents = [
+        "ply", "side", "best", "nodes", "hlen", "plsb", "pcnt", "see_ge", "parse_mv",
+        "sc_mv", "is_rep", "raw_ev", "cdel", "upd_c", "draw_sc", "chk_lim", "elms",
+        "ratt", "batt", "mcap", "mtact", "mppc", "muci", "kbuk", "has_np", "insuff",
+        "make_null", "refresh", "probe", "store", "resize", "pref", "reset", "soft",
+        "hard", "maxd", "maxn", "dext", "excl", "nmp_p", "cont", "alw", "chk", "leg",
+        "ipv", "cnull", "cut", "MTH", "INF", "MATE", "NOEV", "AVX", "FRA",
+        "LMR", "Search", "Acc", "TTE", "Clk", "occ", "all", "nph", "cas",
+        "ksq", "att", "fen", "make", "clr", "put", "rem", "gen", "pick", "eval",
+        "push", "pop", "nload", "nfi", "nfw", "nfb", "now_", "nob", "non", "npw",
+        "nkb", "nqa", "nqb", "nsc", "cap_p", "mfl", "mpr", "ref_s", "eval_fb",
+        "nst", "nsp", "npush", "npop", "neval", "tte", "ttmk", "ttag", "tt_rs", "tt_cl", "ph_",
+        "mask", "age", "key", "sel", "stop", "sil", "hst", "pvl", "evs", "mto",
+        "isc", "ibm", "kil", "cmv", "chi", "ch1", "phi", "npc", "cc1", "cc2",
+        "raw", "sev", "imp", "ext", "bon", "lok", "fpb", "ttc", "stab", "psc",
+        "bsc", "pbm", "pond", "bok", "lgh", "pgh", "mtg", "inf", "col", "OVH",
+        "CM_", "CSC", "CMX", "NA_", "NH_", "FQC", "FPN", "FPB", "FPR", "FPQ",
+        "FCN", "FCB", "FCR", "FCQ", "hv3", "s2tt", "sftt", "uh16", "gch", "uch",
+        "gph", "uph", "asc", "apw", "scl", "stm", "thr", "emp", "own", "opp",
+        "prm", "sft", "sout", "cnt", "dec", "sum", "lim", "ret", "mt_",
+    ]
+    # Deduplicate preserving order
+    seen_u: set[str] = set()
+    user_idents = [x for x in user_idents if not (x in seen_u or seen_u.add(x))]
+
+    # Collect all existing identifiers in code so we never collide
+    # Strip constant declarations that we inline as literals (`P..NO`, `FQ..FE`)
+    code = re.sub(r"constexpr int P=0,N=1,BI=2,R=3,Q=4,K=5,NO=6,", "constexpr int ", code)
+    code = re.sub(r"constexpr u16 FQ=0,FD=1,FK=2,FQC=3,FC=4,FE=5;", "", code)
+    code_nostr = re.sub(r'R"~\([^)]*\)~"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', "", code)
+    used: set[str] = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", code_nostr)) - set(const_inline.keys())
+    for _, v in macro_map:
+        used.add(v)
+    for v in type_map.values():
+        used.add(v)
+
+    # Generate unused 1-char then 2-char identifiers, and assign shortest to highest-frequency user_idents!
+    pool: list[str] = []
+    alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    alnum = "0123456789" + alpha
+    for a in alpha:
+        if a not in used:
+            pool.append(a)
+    for a in alpha:
+        for b in alnum:
+            cand = a + b
+            if cand not in used:
+                pool.append(cand)
+
+    # Build full token replacement map (only for identifiers that actually appear)
+    tok_counts: dict[str, int] = {}
+    for line in code.splitlines():
+        if line.startswith("#") or "using namespace std;" in line:
+            continue
+        ls = re.sub(r'R"~\([^)]*\)~"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', "", line)
+        for m in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", ls):
+            tok_counts[m] = tok_counts.get(m, 0) + 1
+
+    rep: dict[str, str] = {}
+    # Apply macros only if they strictly save bytes (definition cost ~ 10 + len(k) + len(v))
+    active_macros: list[tuple[str, str]] = []
+    for k, v in macro_map:
+        if k in ("constexpr", "return"):
+            if k == "constexpr" and tok_counts.get(k, 0) > 0:
+                rep[k] = v
+            continue
+        cnt = tok_counts.get(k, 0)
+        if cnt * (len(k) - len(v)) > 9 + len(v) + len(k):
+            rep[k] = v
+            active_macros.append((v, k))
+
+    for k, v in type_map.items():
+        if k == "Board":
+            rep[k] = v
+        elif k == "size_t":
+            if tok_counts.get(k, 0) > 0:
+                rep[k] = v
+        else:
+            rep[k] = v
+
+    for k, v in const_inline.items():
+        rep[k] = v
+
+    # Sort user_idents by descending occurrence count so highest-frequency get 1-char names!
+    ranked_u = sorted(
+        (ident for ident in user_idents if ident not in const_inline and tok_counts.get(ident, 0) > 0),
+        key=lambda x: tok_counts[x] * len(x),
+        reverse=True,
+    )
+    pi = 0
+    for ident in ranked_u:
+        if len(pool[pi]) < len(ident):
+            rep[ident] = pool[pi]
+            pi += 1
+
+    def replace_tokens_in_line(line: str) -> str:
+        out: list[str] = []
+        i, n = 0, len(line)
+        while i < n:
+            ch = line[i]
+            if ch == "R" and i + 3 < n and line[i + 1 : i + 4] == '"~(':
+                end = line.find(')~"', i + 4)
+                out.append(line[i : end + 3])
+                i = end + 3
+                continue
+            if ch in ('"', "'"):
+                q = ch
+                j = i + 1
+                while j < n:
+                    if line[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if line[j] == q:
+                        j += 1
+                        break
+                    j += 1
+                out.append(line[i:j])
+                i = j
+                continue
+            if ch.isalpha() or ch == "_":
+                j = i + 1
+                while j < n and (line[j].isalnum() or line[j] == "_"):
+                    j += 1
+                tok = line[i:j]
+                # Never replace after `::` (e.g. chrono::milliseconds, ios::sync_with_stdio)
+                prev_cc = len(out) >= 1 and out[-1].endswith("::")
+                if not prev_cc and tok in rep:
+                    out.append(rep[tok])
+                else:
+                    out.append(tok)
+                i = j
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    # Process lines; inject active_macros right after `using namespace std;`
+    # Note: `using namespace std;` may be at the start of a compacted line!
+    new_lines: list[str] = []
+    macro_block = [f"#define {v} {k}" for v, k in active_macros]
+    injected = False
+    for line in code.splitlines():
+        if line.startswith("#"):
+            # Inside `#define F(i,n) for(int i=0;i<(n);++i)` keep as-is
+            new_lines.append(line)
+            continue
+        if not injected and "using namespace std;" in line:
+            idx = line.index("using namespace std;") + len("using namespace std;")
+            head = line[:idx]
+            tail = line[idx:]
+            new_lines.append(head)
+            new_lines.extend(macro_block)
+            injected = True
+            if tail:
+                new_lines.append(replace_tokens_in_line(tail))
+            continue
+        new_lines.append(replace_tokens_in_line(line))
+    res = "\n".join(new_lines) + "\n"
+    res = res.replace("Y if(", "EI(")
+    return res
 
 
 def verify_binary(bin_path: str) -> None:
@@ -238,7 +439,9 @@ def main() -> int:
     ap.add_argument("--src", default="cpp/spike_64k.cpp")
     ap.add_argument("--b91", default="", help="Optional Base91 SPKM weight file")
     ap.add_argument("--arch", choices=["screlu", "pairwise", "both"], default="screlu")
+    ap.add_argument("--kb", choices=["1", "multi"], default="multi")
     ap.add_argument("--keep-fallback", action="store_true")
+    ap.add_argument("--no-minify", action="store_true")
     ap.add_argument("--out", default="cpp/spike_submit.cpp")
     ap.add_argument("--max-bytes", type=int, default=64000, help="Hard byte limit (default 64000 < 64KB decimal & 65536 KiB)")
     ap.add_argument("--verify", action="store_true")
@@ -250,26 +453,29 @@ def main() -> int:
     if not args.keep_fallback and b91:
         src = strip_block(src, "FB")
         src = strip_block(src, "FB_CALL")
+    if args.kb == "1":
+        src = strip_block(src, "KB_MULTI")
     if args.arch == "screlu":
         src = strip_block(src, "PW")
         src = strip_block(src, "PW_CALL")
     elif args.arch == "pairwise":
         src = strip_block(src, "SCRELU")
         src = strip_block(src, "SCRELU_CALL")
-        # Remove trailing `else` from PW_CALL_END -> simplify `if(NET.pw){...}else{}` cleanly
-        src = re.sub(r"if\(NET\.pw\)\{", "{", src)
-        src = re.sub(r"\}else\s*\{\s*\}", "}", src)
+        src = re.sub(r"if\(npw\)\{", "{", src)
+        src = re.sub(r"\}else\s*(?://[^\n]*\n\s*)*\{\s*\}", "}", src)
 
     compacted = compact_cpp(src)
+    if not args.no_minify:
+        compacted = minify_cpp(compacted)
     code_bytes = len(compacted.encode("utf-8"))
     if b91:
         compacted, cnt = re.subn(
-            r'static constexpr char NET_DATA\[\]=R"~\([^)]*\)~";',
-            lambda _: f'static constexpr char NET_DATA[]=R"~({b91})~";',
+            r'(?:const|O) char\*ND=R"~\([^)]*\)~";',
+            lambda _: f'O char*ND=R"~({b91})~";' if not args.no_minify else f'const char*ND=R"~({b91})~";',
             compacted,
             count=1,
         )
-        assert cnt == 1, "NET_DATA placeholder missing after compaction"
+        assert cnt == 1, "ND placeholder missing after compaction"
 
     total_bytes = len(compacted.encode("utf-8"))
     with open(args.out, "w", encoding="utf-8") as f:
