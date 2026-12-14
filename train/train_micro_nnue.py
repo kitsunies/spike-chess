@@ -639,6 +639,8 @@ def cross_check_cpp(cpp_path: str, net_dict: Dict[str, object]) -> None:
 # GPU Training Loop (WSD + QAT on Decay + Atomic Checkpoints)
 # ---------------------------------------------------------------------------
 def train_micro(args: argparse.Namespace) -> int:
+    if args.init_pt and (args.qat_start != 1 or args.step_ft < 1):
+        raise ValueError("Fine-tuning requires --qat-start 1 and a positive --step-ft")
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -648,6 +650,10 @@ def train_micro(args: argparse.Namespace) -> int:
     n_total = len(recs)
     n_val = max(1000, int(n_total * args.val_split))
     n_train = n_total - n_val
+    if n_train < args.batch:
+        raise ValueError("Need at least one full training batch after validation. Reduce --batch.")
+    if args.wdl and np.min(recs[:, 68]) == np.max(recs[:, 68]) == 1:
+        raise ValueError("Only draws found. For evaluation-only data use --wdl 0.")
     train_np = recs[:n_train]
     val_np = recs[n_train:]
 
@@ -659,6 +665,10 @@ def train_micro(args: argparse.Namespace) -> int:
         qb=args.qb,
         use_factorizer=(args.kb > 1),
     ).to(device)
+
+    if args.init_pt:
+        checkpoint = torch.load(args.init_pt, map_location="cpu", weights_only=True)
+        model.load_state_dict(checkpoint["model"], strict=True)
 
     kb_lut, mir_lut = build_micro_luts(args.kb, device)
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
@@ -708,18 +718,20 @@ def train_micro(args: argparse.Namespace) -> int:
     # Pinned staging buffer for fast CPU->GPU streaming
     pin_buf = torch.empty((bs, 72), dtype=torch.uint8, pin_memory=(device.type == "cuda"))
     best_val = 1e9
+    best_epoch = None
     gstep = 0
 
-    for ep in range(1, args.epochs + 1):
+    # Score the starting weights on the new validation set before updating them.
+    for ep in range(0 if args.init_pt else 1, args.epochs + 1):
         t_ep = time.perf_counter()
         model.train()
-        use_qat = args.step_ft > 0 and ep >= qat_start_ep
+        use_qat = args.step_ft > 0 and (ep == 0 or ep >= qat_start_ep)
         q_ft = args.step_ft if use_qat else 0
         q_out = args.step_out if use_qat else 0
 
         # Block-shuffled epoch order (64K record blocks for high locality + randomness)
         blk = 65536
-        n_blk = (n_train + blk - 1) // blk
+        n_blk = (n_train + blk - 1) // blk if ep else 0
         order = np.random.permutation(n_blk)
         tr_loss_sum = 0.0
         tr_batches = 0
@@ -790,9 +802,10 @@ def train_micro(args: argparse.Namespace) -> int:
         dt = time.perf_counter() - t_ep
         tag = ""
         # Always export & measure compressed size on QAT epochs or best val
-        should_save = (val_loss < best_val) or (use_qat and ep == args.epochs)
+        should_save = val_loss < best_val or (not args.init_pt and use_qat and ep == args.epochs)
         if val_loss < best_val:
             best_val = val_loss
+            best_epoch = ep
             tag = " *best*"
         if use_qat:
             tag += " [QAT]"
@@ -800,7 +813,7 @@ def train_micro(args: argparse.Namespace) -> int:
         raw, b91, st = export_spkm(model, max(1, args.step_ft), max(1, args.step_out))
         print(
             f"Epoch {ep:2d}/{args.epochs:2d} | train={tr_loss:.6f} | val={val_loss:.6f} | "
-            f"lr={lr_at(max(0, gstep - 1)):.6f} | {n_train / dt / 1e6:.2f}M pos/s | {dt:.1f}s | "
+            f"lr={lr_at(max(0, gstep - 1)):.6f} | {tr_batches * bs / dt / 1e6:.2f}M pos/s | {dt:.1f}s | "
             f"b91={st['base91_bytes']:,}B ({st['bits_per_weight']:.2f} bpw){tag}",
             flush=True,
         )
@@ -821,6 +834,12 @@ def train_micro(args: argparse.Namespace) -> int:
                 torch.save({"model": model.state_dict(), "args": vars(args), "val": val_loss}, tmp)
                 os.replace(tmp, args.save_pt)
 
+    if args.init_pt:
+        if best_epoch is None:
+            raise RuntimeError("No valid validation score")
+        print(f"Best QAT epoch {best_epoch}, val={best_val:.6f}", flush=True)
+        if best_epoch == 0:
+            print("No improvement. Kept the starting checkpoint.", flush=True)
     # Final quantized eval summary across candidate steps
     if args.sweep_steps:
         print("\n--- Post-Train Step Size / Byte Budget Sweep ---", flush=True)
@@ -863,6 +882,7 @@ def run_self_test() -> int:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Spike-64K Micro-NNUE GPU Trainer + SPKM Packer")
     ap.add_argument("--data", nargs="+", default=[])
+    ap.add_argument("--init-pt", default="", help="Fine-tune a micro checkpoint and keep the best QAT validation epoch")
     ap.add_argument("--kb", type=int, choices=[1, 2, 4], default=1)
     ap.add_argument("--hidden", type=int, default=64)
     ap.add_argument("--arch", choices=["screlu", "pairwise"], default="screlu")
