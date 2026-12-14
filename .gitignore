@@ -11,3 +11,11 @@ config.json
 /train/data
 /train/.venv
 __pycache__/
+
+# local build outputs and large training artifacts
+/spike-64k
+/build/
+*.spkm
+*.b91
+*.pt
+*.spkd

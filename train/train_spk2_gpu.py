@@ -16,7 +16,7 @@ Supports:
   - SOTA training: power loss (default 2.5), WSD / Cosine LR schedule, decoupled AdamW weight decay,
     contiguous-block validation split (zero same-game leakage), optional K fitting (--fit-k / --target-k)
   - Optional warm-start (--resume) from existing SPK3/SPK2/legacy .nnue (including kb expansion) or .pt
-  - Bit-exact SPK2/SPK3 quantized i16 export matching src/nnue.rs and train/verify_nnue.py
+  - Bit-exact SPK2/SPK3 quantized i16 export matching the legacy NNUE binary format
 
 Examples:
     # End-to-end self-test (SPK2 kb=4/8 + SPK3 kb=12 H=1024 pairwise + verify_nnue.py):
@@ -52,7 +52,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
-# Architecture & Binary Format Constants (bit-exact match to src/nnue.rs)
+# Architecture & Binary Format Constants (bit-exact match to the legacy NNUE binary format)
 # ---------------------------------------------------------------------------
 BASE_INPUT_SIZE = 768
 OUTPUT_BUCKETS = 8
@@ -95,12 +95,12 @@ assert RECORD_DTYPE.itemsize == SPKD_RECORD_BYTES
 
 
 # ---------------------------------------------------------------------------
-# King Bucket & Mirror LUT (exact match to src/nnue.rs::king_bucket_and_mirror)
+# King Bucket & Mirror LUT (exact match to the legacy NNUE king-bucket/mirror layout)
 # ---------------------------------------------------------------------------
 def build_king_luts(king_buckets: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Build 64-entry LUTs indexed by perspective-relative king square `rel_sq` in 0..63.
-    Matches src/nnue.rs::king_bucket_and_mirror for king_buckets in {1, 4, 8, 12}.
+    Matches the legacy NNUE king-bucket/mirror layout for king_buckets in {1, 4, 8, 12}.
 
     Returns:
         (kb_lut[64], mirror_lut[64]) as int64 tensors on `device`.
@@ -603,7 +603,7 @@ class Spk2Nnue(nn.Module):
 # ---------------------------------------------------------------------------
 def export_nnue(model: Spk2Nnue, out_path: str) -> int:
     """
-    Export quantized SPK2 (SCReLU) or SPK3 (Pairwise CReLU) binary matching src/nnue.rs bit-for-bit:
+    Export quantized SPK2 (SCReLU) or SPK3 (Pairwise CReLU) binary matching the legacy NNUE binary format bit-for-bit:
       - 16-byte header: b"SPK2"/b"SPK3", kb:u16, hidden:u16, out_buckets:u16(8), qa:u16(255), qb:u16(64), scale:u16(400)
       - ft_weights[kb * 768][hidden] : i16 = round(clamp(w_eff, -7.9, 7.9) * 255).clamp(-32767, 32767)
       - ft_bias[hidden]              : i16 = round(clamp(b, -7.9, 7.9) * 255).clamp(-32767, 32767)
@@ -1512,7 +1512,7 @@ def run_self_test() -> int:
                     f"target mismatch at {i}: {tgt_np[i]} vs {exp_tgt}"
                 )
         print(
-            "[PASS] Vectorized SPKD decoding matches verify_nnue/src/nnue.rs bit-for-bit (kb=1,4,8,12)",
+            "[PASS] Vectorized SPKD decoding matches the legacy NNUE binary format bit-for-bit (kb=1,4,8,12)",
             flush=True,
         )
 

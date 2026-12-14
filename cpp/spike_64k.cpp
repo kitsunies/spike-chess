@@ -31,6 +31,11 @@
 using namespace std;
 using u8=uint8_t;using u16=uint16_t;using u32=unsigned;using u64=uint64_t;
 using i16=short;using i64=long long;
+// <bit> algorithms are C++20; these fallbacks keep a plain g++ -O2 build (gnu++17 default) working, with identical semantics.
+inline int zz0(u64 x){return x?__builtin_ctzll(x):64;}
+inline int zzp(u64 x){return __builtin_popcountll(x);}
+inline u32 zzrr(u32 x,unsigned s){return s?(x>>s)|(x<<(32-s)):x;}
+inline u64 zzrr(u64 x,unsigned s){return s?(x>>s)|(x<<(64-s)):x;}
 #define F(i,n) for(int i=0;i<(n);++i)
 #define RT return
 #define Z(x) memset(&(x),0,sizeof(x))
@@ -54,8 +59,8 @@ bool mcap(u16 m){RT(mfl(m)&4)!=0;}
 bool mpr(u16 m){RT(mfl(m)&8)!=0;}
 bool mtact(u16 m){RT(mfl(m)&12)!=0;}
 int mppc(u16 m){RT N+(mfl(m)&3);}
-AI int plsb(u64&b){int s=countr_zero(b);b&=b-1;RT s;}
-AI int pcnt(u64 b){RT popcount(b);}
+AI int plsb(u64&b){int s=zz0(b);b&=b-1;RT s;}
+AI int pcnt(u64 b){RT zzp(b);}
 
 string muci(u16 m){
  if(!m)RT"0000";
@@ -193,7 +198,7 @@ struct Board{
  u8 ml[64],side=0,cas=0,ep=64,hm=0;
 
  void clr(){Z(*this);memset(ml,NO,64);ep=64;}
- AI int ksq(int c)const{RT countr_zero(bb[c][K]);}
+ AI int ksq(int c)const{RT zz0(bb[c][K]);}
  AI bool has_np(int c)const{RT(bb[c][N]|bb[c][BI]|bb[c][R]|bb[c][Q])!=0;}
  AI bool att(int sq,int by)const{
   if((PA[by^1][sq]&bb[by][P])|(NA[sq]&bb[by][N])|(KA[sq]&bb[by][K]))RT 1;
@@ -360,7 +365,7 @@ inline bool see_ge(const Board&b,u16 m,int thr){
  for(;;){
   u64 mn=at&b.occ[stm];if(!mn)break;
   int p=0;u64 bp=0;for(;p<=K;++p)if((bp=mn&b.bb[stm][p]))break;
-  occ^=B1(countr_zero(bp));
+  occ^=B1(zz0(bp));
   if((p==P||p==BI||p==Q)&&(bq&BM[t]))at|=batt(t,occ)&bq;
   if((p==R||p==Q)&&(rq&RM[t]))at|=ratt(t,occ)&rq;
   at&=occ;stm^=1;v=-v-1-SV[p];
@@ -474,7 +479,7 @@ void tt_rs(size_t mb){
 }
 void tt_en(){if(!tt_ok){tt_rs(tt_req);tt_ok=1;}}
 static_assert(sizeof(TTE)==16);
-AI size_t tti(u64 h){RT ttmk?(h&ttmk):(u64(rotr(u32(h),8))*ttmb)>>16;}
+AI size_t tti(u64 h){RT ttmk?(h&ttmk):(u64(zzrr(u32(h),8))*ttmb)>>16;}
 void tt_cl(){if(!tte.empty())memset(&tte[0],0,tte.size()*sizeof(TTE));ttag=0;ggen=1;}
 #if defined(__GNUC__)||defined(__clang__)
 AI void pref(u64 h){__builtin_prefetch(&tte[tti(h)],0,3);}
@@ -506,7 +511,7 @@ AI void ph_(u64 h){hst[hlen++]=h;pref(h);}
 struct{
  u16 kil[MP][2],cmv[64][64];
  int hi[2][64][64],chi[2][6][64][6];
- i16 ch1[6][64][64],ch2[6][64][64],phi[PS9][6][64],pc[2][CS9],pkc[2][CS9],npc[2][2][CS9],mc[2][CS9],jc[2][CS9],cc1[2][6][64],cc2[2][6][64],ccp[6][64][6][64];
+ i16 ch1[6][64][384],ch2[6][64][384],phi[PS9][6][64],pc[2][CS9],pkc[2][CS9],npc[2][2][CS9],mc[2][CS9],jc[2][CS9],cc1[6][64],cc2[6][64],ccp[6][64][6][64];
 }T{};
 
 void reset(){if(tt_ok&&!++ggen)tt_cl();Z(T);}
@@ -608,8 +613,8 @@ AI int kprobe(const Board&b,int&d){
  if(!pw||(pw&(pw-1)))RT 0;
  kgen();
  int wk,bk,p,ps,stm;
- if(b.bb[0][P]){ps=0;wk=b.ksq(0);bk=b.ksq(1);p=countr_zero(pw);stm=b.side==0;}
- else{ps=1;wk=b.ksq(1)^56;bk=b.ksq(0)^56;p=countr_zero(pw)^56;stm=b.side==1;}
+ if(b.bb[0][P]){ps=0;wk=b.ksq(0);bk=b.ksq(1);p=zz0(pw);stm=b.side==0;}
+ else{ps=1;wk=b.ksq(1)^56;bk=b.ksq(0)^56;p=zz0(pw)^56;stm=b.side==1;}
  int id=kidx(wk,bk,p,stm);
  if(!((kdw[id>>3]>>(id&7))&1))RT 1;
  d=kdt[id];
@@ -621,15 +626,16 @@ AI int raw_ev(const Board&b){
  if(kr==1)RT 0;
  if(kr>=2){int ws=CL(950-kd*10,300,950);RT kr==2?ws:-ws;}
  int s=neval(b),mat=pcnt(b.bb[0][N]|b.bb[1][N]|b.bb[0][BI]|b.bb[1][BI])*3+pcnt(b.bb[0][R]|b.bb[1][R])*5+pcnt(b.bb[0][Q]|b.bb[1][Q])*9;
- s=s*(700+mat*5)/1024;
+ // Calibrate the raw network score before applying search corrections.
+ s=s*(540+mat*3)/1024;
  RT b.hm>12?s*max(100,200-int(b.hm))/200:s;
 }
 AI u64 pkh(const Board&b){RT b.ph^ZP[0][K][b.ksq(0)]^ZP[1][K][b.ksq(1)];}
 AI int cdel(const Board&b,int p){
  int s=b.side,o=s?56:0,d=T.pc[s][b.ph&CM9]+T.pkc[s][pkh(b)&CM9]*3/4+(T.npc[s][0][b.nph[0]&CM9]+T.npc[s][1][b.nph[1]&CM9])*3/4+(T.mc[s][b.mh&CM9]+T.jc[s][b.jh&CM9])/2;
- if(p>=1&&mp[p-1]!=NO)d+=T.cc1[s][mp[p-1]][mto[p-1]]/2;
+ if(p>=1&&mp[p-1]!=NO)d+=T.cc1[mp[p-1]][mto[p-1]^o]/2;
  if(p>=2&&mp[p-2]!=NO){
-  d+=T.cc2[s][mp[p-2]][mto[p-2]]/3;
+  d+=T.cc2[mp[p-2]][mto[p-2]^o]/3;
   if(mp[p-1]!=NO)d+=T.ccp[mp[p-2]][mto[p-2]^o][mp[p-1]][mto[p-1]^o]/2;
  }
  RT d/CSC9;
@@ -639,9 +645,9 @@ void uc(i16&sl,int sd,int w){sl=CL((sl*(256-w)+sd*w)/256,-CMX9,CMX9);}
 void upd_c(const Board&b,int p,int d,int df){
  int s=b.side,o=s?56:0,w=min(24,(d*d+2*d+1)/3),sd=CL(df*CSC9,-CMX9,CMX9);
  uc(T.pc[s][b.ph&CM9],sd,w);uc(T.pkc[s][pkh(b)&CM9],sd,w);uc(T.npc[s][0][b.nph[0]&CM9],sd,w);uc(T.npc[s][1][b.nph[1]&CM9],sd,w);uc(T.mc[s][b.mh&CM9],sd,w);uc(T.jc[s][b.jh&CM9],sd,w);
- if(p>=1&&mp[p-1]!=NO)uc(T.cc1[s][mp[p-1]][mto[p-1]],sd,w);
+ if(p>=1&&mp[p-1]!=NO)uc(T.cc1[mp[p-1]][mto[p-1]^o],sd,w);
  if(p>=2&&mp[p-2]!=NO){
-  uc(T.cc2[s][mp[p-2]][mto[p-2]],sd,w);
+  uc(T.cc2[mp[p-2]][mto[p-2]^o],sd,w);
   if(mp[p-1]!=NO)uc(T.ccp[mp[p-2]][mto[p-2]^o][mp[p-1]][mto[p-1]^o],sd,w);
  }
 }
@@ -659,14 +665,17 @@ int fifty(const Board&b,int ply){
 }
 void uh(int&e,int b){e+=b-e*abs(b)/HM9;}
 void uh16(i16&e,int b){e=CL(e+b-e*abs(b)/HM9,-HM9,HM9);}
-int gch(int p,int t){
- int v=p>=1&&mp[p-1]!=NO?T.ch1[mp[p-1]][mto[p-1]][t]:0;
- if(p>=2&&mp[p-2]!=NO)v+=T.ch2[mp[p-2]][mto[p-2]][t]/2;
+// Encode the moving piece and destination together. Mirror ranks for Black.
+int gch(int p,int t,int s){
+ int o=s?56:0;
+ int v=p>=1&&mp[p-1]!=NO?T.ch1[mp[p-1]][mto[p-1]^o][t^o]:0;
+ if(p>=2&&mp[p-2]!=NO)v+=T.ch2[mp[p-2]][mto[p-2]^o][t^o]/2;
  RT v;
 }
-void uch(int p,int t,int b){
- if(p>=1&&mp[p-1]!=NO)uh16(T.ch1[mp[p-1]][mto[p-1]][t],b);
- if(p>=2&&mp[p-2]!=NO)uh16(T.ch2[mp[p-2]][mto[p-2]][t],b);
+void uch(int p,int t,int bn,int s){
+ int o=s?56:0;
+ if(p>=1&&mp[p-1]!=NO)uh16(T.ch1[mp[p-1]][mto[p-1]^o][t^o],bn);
+ if(p>=2&&mp[p-2]!=NO)uh16(T.ch2[mp[p-2]][mto[p-2]^o][t^o],bn);
 }
 int gph(const Board&b,int p,int t){RT p<6?T.phi[b.ph&PM9][p][t]:0;}
 void uph(const Board&b,int p,int t,int x){if(p<6)uh16(T.phi[b.ph&PM9][p][t],x);}
@@ -709,12 +718,23 @@ struct MPick{
    }EI(st==4){
     if(sq&&!p7){st=6;continue;}
     l.n=0;gen<2>(b,l);i=0;int w=0;
+    // Order escapes from cheaper attackers ahead of moves into their reach.
+    int op=b.side^1;u64 pw=b.bb[op][P];
+    u64 pa=op?((pw&~F1)>>9)|((pw&~(F1<<7))>>7):((pw&~F1)<<7)|((pw&~(F1<<7))<<9);
+    u64 ma=pa;
+    for(u64 x=b.bb[op][N];x;)ma|=NA[plsb(x)];
+    for(u64 x=b.bb[op][BI];x;)ma|=batt(plsb(x),b.all);
+    u64 ra=ma;
+    for(u64 x=b.bb[op][R];x;)ra|=ratt(plsb(x),b.all);
+    u64 danger[6]={0,pa,pa,ma,ra,0};
     F(j,l.n){
      u16 m=l.m[j];if(m==tm||m==km[0]||m==km[1]||m==km[2])continue;
      int s;
      if(mpr(m))s=mppc(m)==N?750000:-600000;
      else{
-      s=T.hi[b.side][mf(m)][mt(m)]+gch(ply,mt(m))+gph(b,b.ml[mf(m)],mt(m));
+      int pc=b.ml[mf(m)];
+      s=T.hi[b.side][mf(m)][mt(m)]+gch(ply,pc*64+mt(m),b.side)+gph(b,pc,mt(m));
+      s+=(bool(danger[pc]&B1(mf(m)))-bool(danger[pc]&B1(mt(m))))*SV[pc]*8;
       if(s<hcut)continue;
      }
      l.m[w]=m;sc[w++]=s;
@@ -797,15 +817,26 @@ TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
  u16 tm=0;TTE te{};bool ht=0;
  if(!ex&&probe(b.h,te)){
   ht=1;tm=te.bm;
-  if(!ipv&&te.d>=d){int ts=sftt(te.sc,ply),bd=te.ba&3;if(bd==1||(bd==2&&ts>=bt)||(bd==3&&ts<=al))RT ts;}
+  if(!ipv&&te.d>=d){
+   int ts=sftt(te.sc,ply),bd=te.ba&3;
+   if(bd==1||(bd==2&&ts>=bt)||(bd==3&&ts<=al)){
+    if(ts>=bt&&tm&&!mtact(tm))uh(T.hi[b.side][mf(tm)][mt(tm)],min(1600,120*d));
+    RT ts;
+   }
+  }
  }
  int raw=chk?-INF:(ht&&te.ev!=NOEV?te.ev:raw_ev(b));
  int sev=chk?-INF:ce(b,raw,ply);
  evs[ply]=sev;dext[ply]=ply?dext[ply-1]:0;
+ // Reward the previous quiet move for lowering the opposing evaluation.
+ if(!ex&&!chk&&pr&&!mtact(pr)&&evs[ply-1]!=-INF){
+  int gain=CL(-4*(sev+evs[ply-1]),-800,800);
+  uh(T.hi[b.side^1][mf(pr)][mt(pr)],gain);
+ }
  bool imp=!chk&&ply>=2&&evs[ply-2]!=-INF&&sev>evs[ply-2];
 
  if(!ipv&&!chk&&!ex){
-  if(d<=7&&abs(bt)<MTH){int mg=75*d-(imp?24:0);if(sev-mg>=bt)RT sev-mg;}
+  if(d<=8&&abs(bt)<MTH){int mg=65*d-(imp?45:0);if(sev-mg>=bt)RT sev-mg;}
   if(d<=2&&sev+240*d<=al){int q=qs(b,al,bt,ply,0);if(q<=al)RT q;}
   bool tn=!(ht&&(te.ba&3)==3&&sftt(te.sc,ply)<bt);
   if(cnull&&tn&&d>=3&&ply>=nmp_p&&sev>=bt&&b.has_np(b.side)){
@@ -835,7 +866,7 @@ TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
    }
   }
  }
- if(d>=4&&!tm&&!ex)--d;
+ if(d>=3&&!tm&&!ex)--d;
 
  MPick mpk(b,tm,ply,pr);
  int oa=al,best=-INF,leg=0,qc=0,cc=0,ms=0;u16 bm=0;bool ttc=tm&&mtact(tm);
@@ -874,9 +905,10 @@ TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
   u64 n0=nodes;bool gc=nb.chk(nb.side);int nd=max(0,d-1+ext),s;
   if(leg==1)s=-ab(nb,nd,ply+1,-bt,-al,1,!ipv&&!cut,m);
   else{
-   int r=0;bool lok=iq||(mpr(m)&&!iqp&&!mcap(m));
+   // Deferred losing captures can also be reduced.
+   int r=0;bool lok=iq||ms<800000;
    if(d>=3&&leg>=3&&lok&&!chk&&!gc){
-    int qh=iq?(ms<800000?ms:T.hi[b.side][mf(m)][mt(m)]+gch(ply,mt(m))+gph(b,a,mt(m))):0;
+    int qh=iq?(ms<800000?ms:T.hi[b.side][mf(m)][mt(m)]+gch(ply,a*64+mt(m),b.side)+gph(b,a,mt(m))):0;
     r=LMR[min(d,63)][min(leg,63)]-(ipv?1:(cut?-1:0))-imp+ttc-(ms>=800000)-CL(qh/6000,-2,2);
     r=CL(r,0,max(0,nd-1));
    }
@@ -897,12 +929,12 @@ TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
      pvl[ply]=1+cl;
     }
     if(s>=bt){
-     int bon=min(2000,d*d*16);
+     int bon=min(2000,d*160);
      if(iq){
       if(ply<MP&&T.kil[ply][0]!=m){T.kil[ply][1]=T.kil[ply][0];T.kil[ply][0]=m;}
       if(pr)T.cmv[mf(pr)][mt(pr)]=m;
-      uh(T.hi[b.side][mf(m)][mt(m)],bon);uch(ply,mt(m),bon);uph(b,a,mt(m),bon);
-      F(k,qc){u16 qm=qt[k].first;uh(T.hi[b.side][mf(qm)][mt(qm)],-bon);uch(ply,mt(qm),-bon);uph(b,qt[k].second,mt(qm),-bon);}
+      uh(T.hi[b.side][mf(m)][mt(m)],bon);uch(ply,a*64+mt(m),bon,b.side);uph(b,a,mt(m),bon);
+      F(k,qc){u16 qm=qt[k].first;uh(T.hi[b.side][mf(qm)][mt(qm)],-bon);uch(ply,qt[k].second*64+mt(qm),-bon,b.side);uph(b,qt[k].second,mt(qm),-bon);}
      }EI(mcap(m)&&a<6&&v<6)uh(T.chi[b.side][a][mt(m)][v],bon);
      F(k,cc)uh(T.chi[b.side][ct[k].a][ct[k].t][ct[k].v],-bon);
      break;
@@ -922,7 +954,9 @@ TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
 
 TC u16 go(const Board&b,const vector<u64>&gh){
  nodes=sel=0;stop=0;
- hv3(T.hi);hv3(T.chi[0]);hv3(T.chi[1]);hv3(T.ch1);hv3(T.ch2);hv3(T.phi);
+ hv3(T.hi);hv3(T.chi[0]);hv3(T.chi[1]);hv3(T.phi);
+ // Piece-specific continuation entries get fewer samples.
+ if(!(ttag&3)){hv3(T.ch1);hv3(T.ch2);}
  Z(T.kil);Z(excl);for(int&p:mp)p=NO;Z(dext);nmp_p=0;Z(rn);
  hlen=0;size_t gs=gh.size()>880?gh.size()-880:0;for(size_t i=gs;i<gh.size();++i)hst[hlen++]=gh[i];
  refresh(b);ttag=(ttag+1)&63;
@@ -976,13 +1010,13 @@ int main(){
   istringstream ss(ln);vector<string>tk;for(string w;ss>>w;)tk.push_back(std::move(w));
   if(tk.empty())continue;
   int n=tk.size();const string&c=tk[0];
-  if(c=="uci")cout<<"id name Spike-64K\nid author Spike Team\noption name Hash type spin default 512 min 1 max 896\noption name Contempt type spin default 15 min -100 max 100\nuciok"<<endl;
+  if(c=="uci")cout<<"id name Spike-64K\nid author Spike Team\noption name Hash type spin default 256 min 1 max 512\noption name Contempt type spin default 15 min -100 max 100\nuciok"<<endl;
   EI(c=="isready"){tt_en();cout<<"readyok"<<endl;}
   EI(c=="ucinewgame"){reset();b.fen(SP);gh={b.h};bok=1;hl=0;pd.clear();pond=0;}
   EI(c=="setoption"&&n>=5&&tk[1]=="name"&&tk[3]=="value"){
    string nm=tk[2];for(char&ch:nm)ch=tolower(u8(ch));
    i64 v=strtoll(tk[4].c_str(),0,10);
-   if(nm=="hash"&&v>0){size_t nb=CL(v,1ll,896ll);if(nb!=tt_req||!tt_ok){tt_req=nb;tt_ok=0;vector<TTE>().swap(tte);ttmb=0;ttmk=0;}}
+   if(nm=="hash"&&v>0){size_t nb=CL(v,1ll,512ll);if(nb!=tt_req||!tt_ok){tt_req=nb;tt_ok=0;vector<TTE>().swap(tte);ttmb=0;ttmk=0;}}
    EI(nm=="contempt")cont=CL(v,-100ll,100ll);
   }EI(c=="position"){
    pd.clear();pond=0;int i=1;bool ok=0,br=0;Board pb;vector<u64>pgh;
@@ -1040,4 +1074,5 @@ int main(){
   EI(c=="eval"){refresh(b);cerr<<"static eval: "<<neval(b)<<" cp"<<endl;}
   EI(c=="quit")break;
  }
+ RT 0;
 }
