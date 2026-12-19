@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/spike.png" alt="Spike, the Spike-64K mascot" width="480">
+</p>
+
 # Spike-64K
 
 A single-file C++20 UCI chess bot in **61 KB of source**: an original
