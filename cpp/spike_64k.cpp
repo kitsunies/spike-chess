@@ -141,19 +141,19 @@ AI int nfi(int s,int k,int c,int p,int sq){
  RT kbuk(k,s)*768+(c!=s)*384+p*64+((s?sq^56:sq)^((k&7)>=4?7:0));
 }
 bool nload(){
- vector<u8>D;for(const char*q=ND;*q;++q)if(u8(*q)>32)D.push_back(u8(*q)-33);
+ vector<u8>D;for(const char*q=ND;*q;++q){u8 c=u8(*q);if(c&&c!=13)D.push_back(c<13?c-1:c-2);}
  u32 p=0,len=u32(D.size());if(len<20)RT 0;
  auto r1=[&]{RT p<len?int(D[p++]):0;};
- auto r2=[&]{int a=r1();RT a*94+r1();};
- auto rn=[&](int n){u32 v=0;F(i,n)v=v*94+r1();RT v;};
- // Codec 4f: 6 causal FT activity-context rANS streams + fb/ow_diff stream, Base94
+ auto r2=[&]{int a=r1();RT a*125+r1();};
+ auto rn=[&](int n){u32 v=0;F(i,n)v=v*125+r1();RT v;};
+ // Codec 4f: 6 causal FT activity-context rANS streams + fb/ow_diff stream, Base125
  static int sb[6],fr[6][2048],cm[6][2048],zr[6],nx[6];static u16 lt[6][4096];static u32 x[6],dp[6],de[6];
  auto init_s=[&](int k){
   sb[k]=r2()-4096;int ns=r2(),c=0;zr[k]=0;nx[k]=-1;
   for(int s=0;s<ns;){
    int f=r1();
-   if(f==93){s+=r1()+1;continue;}
-   if(f>=49)f=(f-49)*94+r1()+49;
+   if(f==124){s+=r1()+1;continue;}
+   if(f>=64)f=(f-64)*125+r1()+64;
    fr[k][s]=f;cm[k][s]=c;
    while(f--)lt[k][c++]=s;
    ++s;
@@ -163,7 +163,7 @@ bool nload(){
  auto rs=[&](int k){
   u32 sl=x[k]&4095;int s=lt[k][sl];
   x[k]=fr[k][s]*(x[k]>>12)+(sl-cm[k][s]);
-  while(x[k]<(1u<<19))x[k]=x[k]*94+(dp[k]<de[k]?D[dp[k]++]:0);
+  while(x[k]<(1u<<19))x[k]=x[k]*125+(dp[k]<de[k]?D[dp[k]++]:0);
   RT s;
  };
  auto dec=[&](int k){

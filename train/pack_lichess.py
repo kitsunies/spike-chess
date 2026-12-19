@@ -1,8 +1,9 @@
 """Select quiet positions from Lichess/chess-position-evaluations parquet.
 
 Install chess and pyarrow. Rows for each FEN must be contiguous, as in the
-original export. Lichess cp is White-relative. Use --wdl 0 when training on
-these SPKD records because the database has no game outcomes.
+original export. Lichess cp is White-relative. These records have no game outcomes, so the
+outcome byte is set to 255 (unknown). Trainers must exclude unknown outcomes
+from WDL blending. `--wdl 0` remains a safe compatibility setting.
 """
 import argparse
 from itertools import groupby, islice
@@ -49,7 +50,7 @@ def pack(row):
         record[32 + i] = board.piece_type_at(square) - 1 + 6 * int(not board.color_at(square))
     struct.pack_into("<6Bh", record, 64, board.occupied.bit_count(),
                      int(not board.turn), board.king(chess.WHITE),
-                     board.king(chess.BLACK), 1, 0, cp)
+                     board.king(chess.BLACK), 255, 0, cp)
     return bytes(record)
 
 

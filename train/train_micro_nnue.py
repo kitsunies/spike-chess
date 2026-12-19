@@ -652,8 +652,8 @@ def train_micro(args: argparse.Namespace) -> int:
     n_train = n_total - n_val
     if n_train < args.batch:
         raise ValueError("Need at least one full training batch after validation. Reduce --batch.")
-    if args.wdl and np.min(recs[:, 68]) == np.max(recs[:, 68]) == 1:
-        raise ValueError("Only draws found. For evaluation-only data use --wdl 0.")
+    if args.wdl:
+        base_tr.validate_outcome_blend(recs, args.wdl)
     train_np = recs[:n_train]
     val_np = recs[n_train:]
 
