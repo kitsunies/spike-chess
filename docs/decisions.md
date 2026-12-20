@@ -36,3 +36,9 @@ Rate-penalized QAT, coarser steps and codec work all trade accuracy for bytes at
 1. Rate-penalized QAT on ft96 itself (kb1) to free bytes, then spend them on H112.
 2. SPSA tuning of the 8 output biases (code constants, zero payload cost).
 3. Larger training set (more of the 2.04B positions) at fixed size.
+
+## Fixed decoder and codebook experiment (2026-12-21)
+- `tools/pack_64k.py --fixed-decoder` specializes the loader to kb1, H64, screlu, and the existing six-stream Codec 4f layout. It saves 10 B on the H64 test net and matches the generic decoder on all 19 static-eval FENs.
+- `--codebook 16` projects quantized symbols onto 16 learned-style scalar levels. On `m11_ft9019.spkm`, source size fell from 54,061 B to 43,080 B with the generic decoder, or 43,074 B with the fixed decoder.
+- A 20-game 30 ms self-play match against the unprojected net scored 10-10 with no draws. The point estimate is 0 Elo, with a 95% binomial interval of about +/-148 Elo.
+- This was a post-quantization proxy. PyTorch is not installed in this checkout, so no fresh gradient-trained codebook net or independent validation loss was produced.

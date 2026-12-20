@@ -84,6 +84,13 @@ def ste_quant(x: torch.Tensor, step_float: float, clamp_max: float) -> torch.Ten
     return x + (q - x).detach()
 
 
+def ste_codebook(x: torch.Tensor, codebook: torch.Tensor) -> torch.Tensor:
+    """Project scalars to a learned 1D codebook while keeping identity gradients for x."""
+    idx = (x.unsqueeze(-1) - codebook).abs().argmin(dim=-1)
+    q = codebook[idx]
+    return q + (x - q).detach()
+
+
 # ---------------------------------------------------------------------------
 # Micro-NNUE PyTorch Model
 # ---------------------------------------------------------------------------
@@ -95,6 +102,7 @@ class MicroNnue(nn.Module):
         arch: str = "screlu",
         qa: int = 128,
         qb: int = 64,
+        codebook_size: int = 0,
         use_factorizer: Optional[bool] = None,
     ) -> None:
         super().__init__()
@@ -103,6 +111,7 @@ class MicroNnue(nn.Module):
         self.arch = arch
         self.qa = int(qa)
         self.qb = int(qb)
+        self.codebook_size = int(codebook_size)
         self.use_factorizer = (kb > 1) if use_factorizer is None else bool(use_factorizer)
         self.num_features = self.kb * 768
         self.pad_idx = self.num_features
@@ -125,6 +134,12 @@ class MicroNnue(nn.Module):
         self.out_w = nn.Parameter(torch.empty(OB_COUNT, out_in))
         nn.init.normal_(self.out_w, mean=0.0, std=0.05)
         self.out_b = nn.Parameter(torch.zeros(OB_COUNT))
+        if self.codebook_size:
+            if self.codebook_size < 2:
+                raise ValueError("codebook_size must be zero or at least two")
+            self.codebook = nn.Parameter(torch.linspace(-0.25, 0.25, self.codebook_size))
+        else:
+            self.register_parameter("codebook", None)
 
     def forward_logits(
         self,
@@ -142,6 +157,10 @@ class MicroNnue(nn.Module):
         ft_w = self.ft.weight
         ft_b = self.ft_bias
         out_w = self.out_w
+        if self.codebook is not None:
+            ft_w = torch.cat([ste_codebook(ft_w[:-1], self.codebook), ft_w[-1:]], dim=0)
+            ft_b = ste_codebook(ft_b, self.codebook)
+            out_w = ste_codebook(out_w, self.codebook)
         if qat_step_ft > 0:
             sft = float(qat_step_ft) / float(self.qa)
             ft_w = torch.cat([ste_quant(ft_w[:-1], sft, max_ft_f), ft_w[-1:]], dim=0)
@@ -155,6 +174,8 @@ class MicroNnue(nn.Module):
 
         if self.ft_shared is not None:
             sh_w = self.ft_shared.weight
+            if self.codebook is not None:
+                sh_w = torch.cat([ste_codebook(sh_w[:-1], self.codebook), sh_w[-1:]], dim=0)
             if qat_step_ft > 0:
                 sft = float(qat_step_ft) / float(self.qa)
                 sh_w = torch.cat([ste_quant(sh_w[:-1], sft, max_ft_f), sh_w[-1:]], dim=0)
@@ -178,6 +199,21 @@ class MicroNnue(nn.Module):
         w_sel = out_w[ob]
         b_sel = self.out_b[ob]
         return (feat * w_sel).sum(dim=1) + b_sel
+
+    @torch.no_grad()
+    def project_codebook_(self) -> None:
+        if self.codebook is None:
+            return
+        for w in (self.ft.weight, self.ft_bias, self.ft_shared.weight if self.ft_shared is not None else None, self.out_w):
+            if w is None:
+                continue
+            q = self.codebook[(w.unsqueeze(-1) - self.codebook).abs().argmin(dim=-1)]
+            if w is self.ft.weight:
+                w[:-1].copy_(q[:-1])
+            elif self.ft_shared is not None and w is self.ft_shared.weight:
+                w[:-1].copy_(q[:-1])
+            else:
+                w.copy_(q)
 
     def clamp_weights_(self) -> None:
         max_out_q = min(255, 32767 // self.qa)
@@ -671,6 +707,7 @@ def train_micro(args: argparse.Namespace) -> int:
         arch=args.arch,
         qa=args.qa,
         qb=args.qb,
+        codebook_size=args.codebook_size,
         use_factorizer=(args.kb > 1),
     ).to(device)
 
@@ -717,7 +754,7 @@ def train_micro(args: argparse.Namespace) -> int:
 
     print(
         f"[CONF] SPKM/{args.arch} kb={args.kb} H={args.hidden} QA={args.qa} QB={args.qb} "
-        f"step_ft={args.step_ft} step_out={args.step_out} l1={args.l1} | "
+        f"step_ft={args.step_ft} step_out={args.step_out} l1={args.l1} codebook={args.codebook_size} | "
         f"train={n_train:,} val={n_val:,} | ep={args.epochs} (QAT from ep {qat_start_ep}) | "
         f"lr={args.lr} wd={args.wd} wdl={args.wdl} K=400.0 p=2.5",
         flush=True,
@@ -806,6 +843,7 @@ def train_micro(args: argparse.Namespace) -> int:
                 scaler.step(opt)
                 scaler.update()
                 model.clamp_weights_()
+                model.project_codebook_()
                 if delta_mask is not None:
                     with torch.no_grad():
                         model.ft.weight[:-1].mul_(delta_mask)
@@ -927,6 +965,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--delta-keep", type=float, default=0.0, help="kb>1: keep this fraction of FT deltas (by magnitude), zero the rest")
     ap.add_argument("--l1", type=float, default=0.0, help="Optional L1 sparsity penalty on FT weights")
     ap.add_argument("--rate-lambda", type=float, default=0.0, help="Smooth log2(1+|FT|/step) rate penalty during QAT")
+    ap.add_argument("--codebook-size", type=int, default=0, help="Learned scalar weight codebook size, zero disables it")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--batch", type=int, default=32768)
     ap.add_argument("--lr", type=float, default=0.004)

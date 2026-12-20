@@ -474,6 +474,62 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
     return payload
 
 
+def scalar_codebook(values: np.ndarray, size: int) -> np.ndarray:
+    """Return a small 1D Lloyd codebook for already-quantized symbols."""
+    if size < 2:
+        raise ValueError("codebook size must be at least 2")
+    vals = np.asarray(values, dtype=np.int32)
+    uniq = np.unique(vals)
+    if len(uniq) <= size:
+        return uniq
+    centers = np.rint(np.linspace(int(uniq[0]), int(uniq[-1]), size)).astype(np.int32)
+    for _ in range(32):
+        dist = np.abs(vals[:, None] - centers[None, :])
+        labels = np.argmin(dist, axis=1)
+        new = centers.copy()
+        for i in range(size):
+            members = vals[labels == i]
+            if len(members):
+                new[i] = int(np.rint(members.mean()))
+        if np.array_equal(new, centers):
+            break
+        centers = new
+    return np.unique(centers)
+
+
+def apply_scalar_codebook(m: dict[str, object], size: int) -> tuple[dict[str, object], np.ndarray]:
+    """Project FT, bias and output symbols onto one shared integer codebook."""
+    out = dict(m)
+    arrays = [np.asarray(m["ft_syms"], dtype=np.int32), np.asarray(m["fb_syms"], dtype=np.int32),
+              np.asarray(m["ow_syms"], dtype=np.int32)]
+    codebook = scalar_codebook(np.concatenate([a.reshape(-1) for a in arrays]), size)
+    for key, arr in zip(("ft_syms", "fb_syms", "ow_syms"), arrays):
+        out[key] = codebook[np.argmin(np.abs(arr[..., None] - codebook), axis=-1)].astype(np.int32)
+    return out, codebook
+
+
+def specialize_fixed_decoder(src: str) -> str:
+    """Use the one-bucket H64 screlu loader used by the shipped net."""
+    start = src.index("bool nload(){")
+    end = src.index("\n}\n\nstruct Board", start) + 2
+    fixed = r'''bool nload(){
+ vector<u8>D;for(const char*q=ND;*q;++q){u8 c=u8(*q);if(c&&c!=13)D.push_back(c<13?c-1:c-2);}
+ u32 p=0,len=u32(D.size());
+ auto r1=[&]{RT p<len?int(D[p++]):0;};
+ auto r2=[&]{int a=r1();RT a*125+r1();};
+ auto rn=[&](int n){u32 v=0;F(i,n)v=v*125+r1();RT v;};
+ static int sb[6],fr[6][2048],cm[6][2048],zr[6],nx[6];static u16 lt[6][4096];static u32 x[6],dp[6],de[6];
+ auto init_s=[&](int k){sb[k]=r2()-4096;int ns=r2(),c=0;zr[k]=0;nx[k]=-1;for(int s=0;s<ns;){int f=r1();if(f==124){s+=r1()+1;continue;}if(f>=64)f=(f-64)*125+r1()+64;fr[k][s]=f;cm[k][s]=c;while(f--)lt[k][c++]=s;++s;}x[k]=rn(4);u32 nd=rn(3);dp[k]=p;de[k]=p=min(p+nd,len);};
+ auto rs=[&](int k){u32 sl=x[k]&4095;int s=lt[k][sl];x[k]=fr[k][s]*(x[k]>>12)+(sl-cm[k][s]);while(x[k]<(1u<<19))x[k]=x[k]*125+(dp[k]<de[k]?D[dp[k]++]:0);RT s;};
+ auto dec=[&](int k){if(zr[k]){--zr[k];RT 0;}int s=nx[k]>=0?nx[k]:rs(k);nx[k]=-1;if(s<2){int pw=1;while(s<2){zr[k]+=(s+1)*pw;pw<<=1;s=rs(k);}nx[k]=s;--zr[k];RT 0;}RT s-2+sb[k];};
+ F(k,6)init_s(k);
+ F(h,64)F(pc,12){int g[8][8],e[8][8],r0=pc%6?0:1,r1_=pc%6?8:7,f1=pc==5?4:8;for(int r=r0;r<r1_;++r)F(f,f1){int a=f?abs(e[r][f-1]):0,u=r>r0?abs(e[r-1][f]):0,v=a+u;int kc=(!f||r==r0)?0:(!v?1:v<2?2:v<4?3:v<8?4:5);int pr=(!f&&r==r0)?0:(r==r0?g[r][f-1]:(!f?g[r-1][f]:(g[r][f-1]+g[r-1][f]+1)>>1));e[r][f]=dec(kc);g[r][f]=pr+e[r][f];nfw[(pc*64+r*8+f)*64+h]=g[r][f]*NSFT;}}
+ init_s(0);F(i,64)nfb[i]=dec(0)*NSFT;F(i,1024)now_[i]=dec(0)*NSOUT;F(i,1024)if(i>=128)now_[i]+=now_[i-128];
+ RT 1;
+}'''
+    return src[:start] + fixed + src[end:]
+
+
 # ---------------------------------------------------------------------------
 # Lexer-Exact C++20 Tokenizer, Dead-Branch Stripper, and Frequency-Optimal Minifier
 # ---------------------------------------------------------------------------
@@ -1576,6 +1632,8 @@ def main() -> int:
     ap.add_argument("--wrap-nd", type=int, default=400, help="Wrap ND raw string lines at this column width")
     ap.add_argument("--max-line", type=int, default=400, help="Wrap packed C++ code lines at this column width")
     ap.add_argument("--codec", choices=["4f"], default="4f", help="Codec 4f = 6-ctx Base94 rANS + unreachable skip + ow diff")
+    ap.add_argument("--codebook", type=int, default=0, help="Project quantized symbols onto a shared scalar codebook")
+    ap.add_argument("--fixed-decoder", action="store_true", help="Use the shipped kb1/H64/screlu-only decoder")
     ap.add_argument("--verify", action="store_true")
     args = ap.parse_args()
 
@@ -1587,6 +1645,9 @@ def main() -> int:
     if weights_path:
         if weights_path.endswith(".spkm") or args.spkm:
             spkm_model = load_spkm(weights_path)
+            if args.codebook:
+                spkm_model, codebook = apply_scalar_codebook(spkm_model, args.codebook)
+                print(f"USING SCALAR CODEBOOK k={len(codebook)} values={codebook.tolist()}")
             payload = encode_spkm_codec4f(spkm_model, wrap_col=wcol)
         else:
             payload = open(weights_path, "r", encoding="utf-8").read().strip()
@@ -1671,6 +1732,15 @@ def main() -> int:
         else:
             src = strip_block(src, "NSA_SHIFT")
 
+    if args.fixed_decoder:
+        if (
+            spkm_model is None
+            or int(spkm_model["kb"]) != 1
+            or int(spkm_model["H"]) != 64
+            or bool(spkm_model["pw"])
+        ):
+            raise ValueError("--fixed-decoder requires kb=1, H=64, screlu SPKM model")
+        src = specialize_fixed_decoder(src)
     compacted = compact_cpp(src)
     guard_names: set[str] | None = None
     if not args.no_minify:
