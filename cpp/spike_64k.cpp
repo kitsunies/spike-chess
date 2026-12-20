@@ -2,20 +2,11 @@
 #if defined(__GNUC__)&&!defined(__clang__)
 #pragma GCC optimize("O3")
 #endif
-#include<algorithm>
-#include<bit>
-#include<cctype>
 #include<chrono>
 #include<cmath>
 #include<cstdint>
-#include<cstdlib>
 #include<cstring>
 #include<iostream>
-#include<new>
-#include<sstream>
-#include<string>
-#include<utility>
-#include<vector>
 #if defined(__x86_64__)&&defined(__GNUC__)&&!defined(__clang__)&&defined(__GLIBC__)&&(__GNUC__>=11)
 #define TC __attribute__((target_clones("default","arch=x86-64-v3")))
 #else
@@ -141,19 +132,19 @@ AI int nfi(int s,int k,int c,int p,int sq){
  RT kbuk(k,s)*768+(c!=s)*384+p*64+((s?sq^56:sq)^((k&7)>=4?7:0));
 }
 bool nload(){
- vector<u8>D;for(const char*q=ND;*q;++q)if(u8(*q)>32)D.push_back(u8(*q)-33);
+ vector<u8>D;for(const char*q=ND;*q;++q){u8 c=u8(*q);if(c&&c!=13)D.push_back(c<13?c-1:c-2);}
  u32 p=0,len=u32(D.size());if(len<20)RT 0;
  auto r1=[&]{RT p<len?int(D[p++]):0;};
- auto r2=[&]{int a=r1();RT a*94+r1();};
- auto rn=[&](int n){u32 v=0;F(i,n)v=v*94+r1();RT v;};
- // Codec 4f: 6 causal FT activity-context rANS streams + fb/ow_diff stream, Base94
+ auto r2=[&]{int a=r1();RT a*125+r1();};
+ auto rn=[&](int n){u32 v=0;F(i,n)v=v*125+r1();RT v;};
+ // Codec 4f: 6 causal FT activity-context rANS streams + fb/ow_diff stream, Base125
  static int sb[6],fr[6][2048],cm[6][2048],zr[6],nx[6];static u16 lt[6][4096];static u32 x[6],dp[6],de[6];
  auto init_s=[&](int k){
   sb[k]=r2()-4096;int ns=r2(),c=0;zr[k]=0;nx[k]=-1;
   for(int s=0;s<ns;){
    int f=r1();
-   if(f==93){s+=r1()+1;continue;}
-   if(f>=49)f=(f-49)*94+r1()+49;
+   if(f==124){s+=r1()+1;continue;}
+   if(f>=64)f=(f-64)*125+r1()+64;
    fr[k][s]=f;cm[k][s]=c;
    while(f--)lt[k][c++]=s;
    ++s;
@@ -163,7 +154,7 @@ bool nload(){
  auto rs=[&](int k){
   u32 sl=x[k]&4095;int s=lt[k][sl];
   x[k]=fr[k][s]*(x[k]>>12)+(sl-cm[k][s]);
-  while(x[k]<(1u<<19))x[k]=x[k]*94+(dp[k]<de[k]?D[dp[k]++]:0);
+  while(x[k]<(1u<<19))x[k]=x[k]*125+(dp[k]<de[k]?D[dp[k]++]:0);
   RT s;
  };
  auto dec=[&](int k){
@@ -621,6 +612,16 @@ AI int kprobe(const Board&b,int&d){
  if(int(b.hm)+d+1>=100)RT 0;
  RT b.side==ps?2:3;
 }
+// Drawish endgame scale (/64): pawnless side ahead by at most a minor, or pure opposite-coloured bishops.
+inline int egs_scale(const Board&b,int v){
+ int w=v>0?b.side:!b.side,l=!w;
+ auto np=[&](int x){RT pcnt(b.bb[x][N]|b.bb[x][BI])*3+pcnt(b.bb[x][R])*5+pcnt(b.bb[x][Q])*9;};
+ int sw=np(w),sl=np(l);
+ if(!b.bb[w][P]&&sw-sl<=3-!!b.bb[w][Q])RT sw<=3?4:8;
+ constexpr u64 LT=0x55AA55AA55AA55AAull;
+ if(sw==3&&sl==3&&b.bb[w][BI]&&b.bb[l][BI]&&!(b.bb[w][BI]&LT)!=!(b.bb[l][BI]&LT))RT 24;
+ RT 64;
+}
 AI int raw_ev(const Board&b){
  int kd=0,kr=kprobe(b,kd);
  if(kr==1)RT 0;
@@ -628,6 +629,7 @@ AI int raw_ev(const Board&b){
  int s=neval(b),mat=pcnt(b.bb[0][N]|b.bb[1][N]|b.bb[0][BI]|b.bb[1][BI])*3+pcnt(b.bb[0][R]|b.bb[1][R])*5+pcnt(b.bb[0][Q]|b.bb[1][Q])*9;
  // Calibrate the raw network score before applying search corrections.
  s=s*(540+mat*3)/1024;
+ s=s*egs_scale(b,s)/64;
  RT b.hm>12?s*max(100,200-int(b.hm))/200:s;
 }
 AI u64 pkh(const Board&b){RT b.ph^ZP[0][K][b.ksq(0)]^ZP[1][K][b.ksq(1)];}

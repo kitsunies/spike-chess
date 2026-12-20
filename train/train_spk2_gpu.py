@@ -171,7 +171,7 @@ def decode_spkd_batch(
     side = raw[:, 65].to(torch.int64)      # [B], 0=White, 1=Black
     w_king = raw[:, 66].to(torch.int64)    # [B]
     b_king = raw[:, 67].to(torch.int64)    # [B]
-    wdl_x2 = raw[:, 68].to(torch.float32)  # [B], White POV: 0=B win, 1=draw, 2=W win
+    wdl_x2 = raw[:, 68].to(torch.float32)  # [B], White POV: 0=B win, 1=draw, 2=W win, 255=unknown
 
     # Endian-safe int16 decode of bytes [70..72] (little-endian White POV centipawns)
     cp_u16 = raw[:, 70].to(torch.int32) | (raw[:, 71].to(torch.int32) << 8)
@@ -219,9 +219,12 @@ def decode_spkd_batch(
     # STM-perspective blended target: (1 - wdl) * sigmoid(cp_stm / 400) + wdl * wdl_stm
     is_white = side == 0
     cp_stm = torch.where(is_white, cp_white, -cp_white)
-    wdl_white = wdl_x2 * 0.5
+    # Records without a game result (outcome byte > 2) train on the eval only.
+    known = wdl_x2 <= 2.0
+    wdl_white = torch.where(known, wdl_x2, 1.0) * 0.5
     wdl_stm = torch.where(is_white, wdl_white, 1.0 - wdl_white)
-    target = (1.0 - wdl_weight) * torch.sigmoid(cp_stm / scale) + wdl_weight * wdl_stm
+    w = torch.where(known, wdl_weight, 0.0)
+    target = (1.0 - w) * torch.sigmoid(cp_stm / scale) + w * wdl_stm
 
     return us_idx, them_idx, out_bucket, target
 
@@ -421,6 +424,25 @@ def load_spkd_dataset(paths: Sequence[str], max_samples: int = 0) -> np.ndarray:
         flush=True,
     )
     return data
+
+
+def validate_outcome_blend(records: np.ndarray, wdl_weight: float) -> None:
+    """Reject eval-only SPKD records when result blending is enabled.
+
+    Several teacher-label pipelines use outcome=1 as an unknown/eval-only
+    placeholder. Treating that byte as a draw pulls every target toward 0.5.
+    Use --wdl 0 for those datasets, or supply real game results.
+    """
+    if not wdl_weight or len(records) == 0:
+        return
+    outcomes = records[:, 68]
+    known = outcomes <= 2
+    if known.any() and np.all(outcomes[known] == 1):
+        raise ValueError(
+            "Every known SPKD outcome is a draw, the old eval-only placeholder. "
+            "Repack eval-only data with outcome=255 (unknown), or use --wdl 0."
+        )
+    print(f"[DATA] Outcome-bearing records: {known.mean():.1%} (others train on eval only)", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1022,7 +1044,11 @@ def fit_target_k(
 
     cp_u16 = sub[:, 70].astype(np.int32) | (sub[:, 71].astype(np.int32) << 8)
     cp_w = np.where(cp_u16 >= 32768, cp_u16 - 65536, cp_u16).astype(np.float64)
-    wdl_w = sub[:, 68].astype(np.float64) * 0.5
+    known = sub[:, 68] <= 2
+    if not known.any():
+        return float("nan"), 0  # eval-only data: nothing to fit K against
+    cp_w = cp_w[known]
+    wdl_w = sub[known, 68].astype(np.float64) * 0.5
 
     def objective(k: float) -> float:
         x = np.clip(cp_w / k, -30.0, 30.0)
@@ -1183,7 +1209,7 @@ def train_model(
 
     # Report empirical optimal K (up to 500k samples); adopt if --fit-k is enabled
     k_opt, k_n = fit_target_k(records, loss_power=loss_power, max_samples=500_000)
-    if fit_k:
+    if fit_k and k_n:
         target_k = k_opt
     print(
         f"[DATA] Empirical optimal K={k_opt:.2f} (on {k_n:,} samples, p={loss_power:g}) "
@@ -1763,7 +1789,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         dest="wdl",
         type=float,
         default=0.25,
-        help="WDL outcome blend weight in [0, 1] (default: 0.25)",
+        help="WDL blend weight in [0, 1], applied only to records with a known result (outcome byte <= 2) (default: 0.25)",
     )
     ap.add_argument(
         "--target-k",
@@ -1842,6 +1868,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     paths = resolve_data_paths(args.data)
     records = load_spkd_dataset(paths, max_samples=args.max_samples)
+    validate_outcome_blend(records, args.wdl)
     train_model(
         records=records,
         king_buckets=args.king_buckets,

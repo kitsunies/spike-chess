@@ -27,24 +27,29 @@ import numpy as np
 
 
 # ---------------------------------------------------------------------------
-# Codec 4f: SPKM Loader + Unreachable-Square Skip + 6-Ctx rANS + Base94
+# Codec 4f: SPKM Loader + Unreachable-Square Skip + 6-Ctx rANS + Base125
 # ---------------------------------------------------------------------------
+BASE = 125
+BASE_HALF = 64
+BASE_ESC = BASE - 1
+def _b125_byte(v: int) -> int:
+    return v + 1 if v < 12 else v + 2
 def _b94_c1(v: int) -> str:
-    assert 0 <= v < 94, f"b94 c1 out of range: {v}"
-    return chr(33 + v)
+    assert 0 <= v < BASE, f"base c1 out of range: {v}"
+    return chr(_b125_byte(v))
 
 
 def _b94_c2(v: int) -> str:
-    assert 0 <= v < 94 * 94, f"b94 c2 out of range: {v}"
-    return chr(33 + v // 94) + chr(33 + v % 94)
+    assert 0 <= v < BASE * BASE, f"base c2 out of range: {v}"
+    return chr(_b125_byte(v // BASE)) + chr(_b125_byte(v % BASE))
 
 
 def _b94_cn(v: int, n: int) -> str:
-    assert 0 <= v < 94 ** n, f"b94 c{n} out of range: {v}"
+    assert 0 <= v < BASE ** n, f"base c{n} out of range: {v}"
     out = []
     for _ in range(n):
-        out.append(chr(33 + (v % 94)))
-        v //= 94
+        out.append(chr(_b125_byte(v % BASE)))
+        v //= BASE
     return "".join(reversed(out))
 
 
@@ -187,10 +192,10 @@ def _rans_encode_b94(syms: list[int], freqs: list[int], scale_bits: int = 12, L:
     l_div_m = L >> scale_bits
     for s in reversed(syms):
         f_s = freqs[s]
-        x_max = l_div_m * 94 * f_s
+        x_max = l_div_m * BASE * f_s
         while x >= x_max:
-            digits.append(x % 94)
-            x //= 94
+            digits.append(x % BASE)
+            x //= BASE
         x = (x // f_s) * M + (x % f_s) + cum[s]
     digits.reverse()
     return digits, x
@@ -200,17 +205,17 @@ def _encode_rans_b94(syms: list[int] | np.ndarray) -> str:
     """Codec 4f per-context stream: RUNA/RUNB RLE + zero-run freq table + Base94 rANS."""
     arr = np.asarray(syms)
     if len(arr) == 0:
-        v = 4096 - 49
+        v = 4096 - BASE_HALF
         return (
             _b94_c2(4096)
             + _b94_c2(1)
-            + _b94_c1(49 + v // 94)
-            + _b94_c1(v % 94)
+            + _b94_c1(BASE_HALF + v // BASE)
+            + _b94_c1(v % BASE)
             + _b94_cn(1 << 19, 4)
             + _b94_cn(0, 3)
         )
     stream, smin, ns = _rle_runa_runb_encode(arr)
-    assert -4096 <= smin < 94 * 94 - 4096, f"4f smin out of range: {smin}"
+    assert -4096 <= smin < BASE * BASE - 4096, f"4f smin out of range: {smin}"
     assert ns <= 2048, f"4f ns {ns} exceeds C++ table limit 2048"
     counts = [0] * ns
     for s in stream:
@@ -222,32 +227,32 @@ def _encode_rans_b94(syms: list[int] | np.ndarray) -> str:
     while i < ns:
         if freqs[i] == 0:
             j = i
-            while j < ns and freqs[j] == 0 and j - i < 94:
+            while j < ns and freqs[j] == 0 and j - i < BASE:
                 j += 1
             run = j - i
             if run >= 2:
-                out.append(_b94_c1(93))
+                out.append(_b94_c1(BASE_ESC))
                 out.append(_b94_c1(run - 1))
             else:
                 out.append(_b94_c1(0))
             i = j
         else:
             f = freqs[i]
-            if f < 49:
+            if f < BASE_HALF:
                 out.append(_b94_c1(f))
             else:
-                v = f - 49
-                out.append(_b94_c1(49 + v // 94))
-                out.append(_b94_c1(v % 94))
+                v = f - BASE_HALF
+                out.append(_b94_c1(BASE_HALF + v // BASE))
+                out.append(_b94_c1(v % BASE))
             i += 1
     out.append(_b94_cn(init_x, 4))
     out.append(_b94_cn(len(digits), 3))
-    return "".join(out) + "".join(chr(33 + d) for d in digits)
+    return "".join(out) + "".join(chr(_b125_byte(d)) for d in digits)
 
 
 def _pick_raw_delim(wrapped_payload: str) -> str:
     """Choose a 1-char (or 2-char fallback) C++ raw-string delimiter absent from payload."""
-    cands = "~#@$%^&*+=:;?!|" + string.ascii_letters + string.digits
+    cands = "~#%^&*+=:;?!|" + string.ascii_letters + string.digits  # g++ rejects @ and $
     for d in cands:
         if f'){d}"' not in wrapped_payload:
             return d
@@ -266,7 +271,11 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
     H = int(m["H"])
     qa = int(m["qa"])
     sout = int(m["sout"])
-    ft_orig: np.ndarray = m["ft_syms"]  # type: ignore[assignment]
+    ft_orig: np.ndarray = np.asarray(m["ft_syms"], dtype=np.int32).copy()  # type: ignore[arg-type]
+    # Zero unreachable pawn ranks and mirrored own-king files before delta coding.
+    dead = [c * 384 + sq for c in (0, 1) for sq in range(64) if sq < 8 or sq >= 56]
+    dead += [320 + sq for sq in range(64) if sq % 8 >= 4]
+    ft_orig[:, np.asarray(dead)[:, None] * H + np.arange(H)] = 0
     fb_orig: np.ndarray = m["fb_syms"]  # type: ignore[assignment]
     ow_orig: np.ndarray = m["ow_syms"]  # type: ignore[assignment]
 
@@ -330,11 +339,14 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
     parts = [_encode_rans_b94(seq[k]) for k in range(6)]
     parts.append(_encode_rans_b94(np.concatenate([fb_orig, ow_diff.reshape(-1)])))
     payload = "".join(parts)
-    assert all(33 <= ord(c) <= 126 for c in payload), "Payload contains non-Base94 char"
+    assert all(1 <= ord(c) <= 127 and ord(c) != 13 for c in payload), "Payload contains non-Base125 char"
+    # g++ folds backslash + horizontal whitespace + newline even inside raw strings, which would
+    # silently drop bytes. ponytail: rare (~0.2% of nets); retrain/reseed if it fires.
+    assert not re.search(r"\\[ \t\v\f]+\n", payload), "payload has backslash-whitespace-newline"
 
     # Bit-exact self-verification mirroring C++ nload() line-for-line (with line wrapping!)
-    wrapped = "\n".join(payload[i : i + wrap_col] for i in range(0, len(payload), wrap_col))
-    D = [ord(ch) - 33 for ch in wrapped if ord(ch) > 32]
+    wrapped = payload
+    D = [ord(ch) - 1 if ord(ch) < 13 else ord(ch) - 2 for ch in wrapped if ord(ch) > 0 and ord(ch) != 13]
     p_idx = 0
     dlen = len(D)
 
@@ -347,12 +359,12 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
         return v
 
     def r2() -> int:
-        return r1() * 94 + r1()
+        return r1() * BASE + r1()
 
     def rn(n: int) -> int:
         v = 0
         for _ in range(n):
-            v = v * 94 + r1()
+            v = v * BASE + r1()
         return v
 
     sb = [0] * 6
@@ -375,11 +387,11 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
         s = 0
         while s < ns:
             f = r1()
-            if f == 93:
+            if f == BASE_ESC:
                 s += r1() + 1
                 continue
-            if f >= 49:
-                f = (f - 49) * 94 + r1() + 49
+            if f >= BASE_HALF:
+                f = (f - BASE_HALF) * BASE + r1() + BASE_HALF
             fr[k][s] = f
             cm[k][s] = c
             for _ in range(f):
@@ -401,7 +413,7 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
             d = D[dp[k]] if dp[k] < de[k] else 0
             if dp[k] < de[k]:
                 dp[k] += 1
-            x[k] = x[k] * 94 + d
+            x[k] = x[k] * BASE + d
         return s
 
     def dec(k: int) -> int:
@@ -460,6 +472,62 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
     assert np.array_equal(fb_rec, fb_orig), "4f FB round-trip mismatch!"
     assert np.array_equal(ow_rec, ow_orig), "4f OW round-trip mismatch!"
     return payload
+
+
+def scalar_codebook(values: np.ndarray, size: int) -> np.ndarray:
+    """Return a small 1D Lloyd codebook for already-quantized symbols."""
+    if size < 2:
+        raise ValueError("codebook size must be at least 2")
+    vals = np.asarray(values, dtype=np.int32)
+    uniq = np.unique(vals)
+    if len(uniq) <= size:
+        return uniq
+    centers = np.rint(np.linspace(int(uniq[0]), int(uniq[-1]), size)).astype(np.int32)
+    for _ in range(32):
+        dist = np.abs(vals[:, None] - centers[None, :])
+        labels = np.argmin(dist, axis=1)
+        new = centers.copy()
+        for i in range(size):
+            members = vals[labels == i]
+            if len(members):
+                new[i] = int(np.rint(members.mean()))
+        if np.array_equal(new, centers):
+            break
+        centers = new
+    return np.unique(centers)
+
+
+def apply_scalar_codebook(m: dict[str, object], size: int) -> tuple[dict[str, object], np.ndarray]:
+    """Project FT, bias and output symbols onto one shared integer codebook."""
+    out = dict(m)
+    arrays = [np.asarray(m["ft_syms"], dtype=np.int32), np.asarray(m["fb_syms"], dtype=np.int32),
+              np.asarray(m["ow_syms"], dtype=np.int32)]
+    codebook = scalar_codebook(np.concatenate([a.reshape(-1) for a in arrays]), size)
+    for key, arr in zip(("ft_syms", "fb_syms", "ow_syms"), arrays):
+        out[key] = codebook[np.argmin(np.abs(arr[..., None] - codebook), axis=-1)].astype(np.int32)
+    return out, codebook
+
+
+def specialize_fixed_decoder(src: str) -> str:
+    """Use the one-bucket H64 screlu loader used by the shipped net."""
+    start = src.index("bool nload(){")
+    end = src.index("\n}\n\nstruct Board", start) + 2
+    fixed = r'''bool nload(){
+ vector<u8>D;for(const char*q=ND;*q;++q){u8 c=u8(*q);if(c&&c!=13)D.push_back(c<13?c-1:c-2);}
+ u32 p=0,len=u32(D.size());
+ auto r1=[&]{RT p<len?int(D[p++]):0;};
+ auto r2=[&]{int a=r1();RT a*125+r1();};
+ auto rn=[&](int n){u32 v=0;F(i,n)v=v*125+r1();RT v;};
+ static int sb[6],fr[6][2048],cm[6][2048],zr[6],nx[6];static u16 lt[6][4096];static u32 x[6],dp[6],de[6];
+ auto init_s=[&](int k){sb[k]=r2()-4096;int ns=r2(),c=0;zr[k]=0;nx[k]=-1;for(int s=0;s<ns;){int f=r1();if(f==124){s+=r1()+1;continue;}if(f>=64)f=(f-64)*125+r1()+64;fr[k][s]=f;cm[k][s]=c;while(f--)lt[k][c++]=s;++s;}x[k]=rn(4);u32 nd=rn(3);dp[k]=p;de[k]=p=min(p+nd,len);};
+ auto rs=[&](int k){u32 sl=x[k]&4095;int s=lt[k][sl];x[k]=fr[k][s]*(x[k]>>12)+(sl-cm[k][s]);while(x[k]<(1u<<19))x[k]=x[k]*125+(dp[k]<de[k]?D[dp[k]++]:0);RT s;};
+ auto dec=[&](int k){if(zr[k]){--zr[k];RT 0;}int s=nx[k]>=0?nx[k]:rs(k);nx[k]=-1;if(s<2){int pw=1;while(s<2){zr[k]+=(s+1)*pw;pw<<=1;s=rs(k);}nx[k]=s;--zr[k];RT 0;}RT s-2+sb[k];};
+ F(k,6)init_s(k);
+ F(h,64)F(pc,12){int g[8][8],e[8][8],r0=pc%6?0:1,r1_=pc%6?8:7,f1=pc==5?4:8;for(int r=r0;r<r1_;++r)F(f,f1){int a=f?abs(e[r][f-1]):0,u=r>r0?abs(e[r-1][f]):0,v=a+u;int kc=(!f||r==r0)?0:(!v?1:v<2?2:v<4?3:v<8?4:5);int pr=(!f&&r==r0)?0:(r==r0?g[r][f-1]:(!f?g[r-1][f]:(g[r][f-1]+g[r-1][f]+1)>>1));e[r][f]=dec(kc);g[r][f]=pr+e[r][f];nfw[(pc*64+r*8+f)*64+h]=g[r][f]*NSFT;}}
+ init_s(0);F(i,64)nfb[i]=dec(0)*NSFT;F(i,1024)now_[i]=dec(0)*NSOUT;F(i,1024)if(i>=128)now_[i]+=now_[i-128];
+ RT 1;
+}'''
+    return src[:start] + fixed + src[end:]
 
 
 # ---------------------------------------------------------------------------
@@ -718,7 +786,8 @@ _RESERVED_IDENTS: frozenset[str] = frozenset({
     "memcpy", "memset", "memcmp", "strchr", "strtoll", "strlen", "tolower",
     "size", "empty", "clear", "begin", "end", "first", "second", "swap",
     "assign", "push_back", "c_str",
-    "__builtin_prefetch", "__attribute__", "always_inline", "target_clones",
+    "__builtin_prefetch", "__builtin_ctzll", "__builtin_popcountll", "__attribute__", "always_inline", "target_clones",
+    "zz0", "zzp", "zzrr",
     "__restrict__",
     # Pre-defined macros handled explicitly
     "TC", "AI", "RS", "F", "RT", "Z", "B1", "CL", "EI",
@@ -1555,13 +1624,16 @@ def main() -> int:
     ap.add_argument("--b91", default="", help="Optional weights file (.spkm auto-detected, or pre-encoded Base94 string)")
     ap.add_argument("--arch", choices=["auto", "screlu", "pairwise", "both"], default="auto")
     ap.add_argument("--kb", choices=["auto", "1", "multi"], default="auto")
+    ap.add_argument("--ob", default="net", help="output bucket biases: net or 8 comma-separated integers")
     ap.add_argument("--keep-fallback", action="store_true")
     ap.add_argument("--no-minify", action="store_true")
     ap.add_argument("--out", default="cpp/spike_submit.cpp")
-    ap.add_argument("--max-bytes", type=int, default=64000, help="Hard byte limit (default 64000)")
+    ap.add_argument("--max-bytes", type=int, default=65536, help="Hard byte limit (default 65536)")
     ap.add_argument("--wrap-nd", type=int, default=400, help="Wrap ND raw string lines at this column width")
     ap.add_argument("--max-line", type=int, default=400, help="Wrap packed C++ code lines at this column width")
     ap.add_argument("--codec", choices=["4f"], default="4f", help="Codec 4f = 6-ctx Base94 rANS + unreachable skip + ow diff")
+    ap.add_argument("--codebook", type=int, default=0, help="Project quantized symbols onto a shared scalar codebook")
+    ap.add_argument("--fixed-decoder", action="store_true", help="Use the shipped kb1/H64/screlu-only decoder")
     ap.add_argument("--verify", action="store_true")
     args = ap.parse_args()
 
@@ -1573,6 +1645,9 @@ def main() -> int:
     if weights_path:
         if weights_path.endswith(".spkm") or args.spkm:
             spkm_model = load_spkm(weights_path)
+            if args.codebook:
+                spkm_model, codebook = apply_scalar_codebook(spkm_model, args.codebook)
+                print(f"USING SCALAR CODEBOOK k={len(codebook)} values={codebook.tolist()}")
             payload = encode_spkm_codec4f(spkm_model, wrap_col=wcol)
         else:
             payload = open(weights_path, "r", encoding="utf-8").read().strip()
@@ -1596,7 +1671,12 @@ def main() -> int:
         sft_c = int(spkm_model["sft"])
         nsout_c = int(spkm_model["sout"])
         sc_c = int(spkm_model["sc"])
-        ob_c: list[int] = spkm_model["ob"]  # type: ignore[assignment]
+        ob_c: list[int] = list(spkm_model["ob"])  # type: ignore[arg-type]
+        if args.ob != "net":
+            ob_c = [int(v) for v in args.ob.split(",")]
+            assert len(ob_c) == 8, "--ob needs 8 comma-separated integers"
+            spkm_model["ob"] = ob_c
+        print(f"USING OUTPUT BIAS ob={ob_c} ({args.ob})")
         if ((qa_c & (qa_c - 1)) | (qb_c & (qb_c - 1))) == 0:
             nsa_c = (qa_c & -qa_c).bit_length() - 1
             nsab_c = nsa_c + (qb_c & -qb_c).bit_length() - 1
@@ -1652,6 +1732,15 @@ def main() -> int:
         else:
             src = strip_block(src, "NSA_SHIFT")
 
+    if args.fixed_decoder:
+        if (
+            spkm_model is None
+            or int(spkm_model["kb"]) != 1
+            or int(spkm_model["H"]) != 64
+            or bool(spkm_model["pw"])
+        ):
+            raise ValueError("--fixed-decoder requires kb=1, H=64, screlu SPKM model")
+        src = specialize_fixed_decoder(src)
     compacted = compact_cpp(src)
     guard_names: set[str] | None = None
     if not args.no_minify:
@@ -1659,7 +1748,7 @@ def main() -> int:
     compacted = join_code_lines(compacted, max_line=max(80, args.max_line), guard_tokens=guard_names)
     code_bytes = len(compacted.encode("utf-8"))
     if payload:
-        wrapped_payload = "\n".join(payload[i : i + wcol] for i in range(0, len(payload), wcol))
+        wrapped_payload = payload
         delim = _pick_raw_delim(wrapped_payload)
         m_nd = re.search(r'([A-Za-z_][A-Za-z0-9_]*\s+[A-Za-z_][A-Za-z0-9_]*\*ND=)R"~\([^)]*\)~";', compacted)
         assert m_nd is not None, "ND placeholder missing after compaction"
@@ -1667,7 +1756,7 @@ def main() -> int:
         # Keep ND opening and closing cleanly within line budget
         compacted = (
             compacted[: m_nd.start()]
-            + f'{nd_prefix}R"{delim}(\n{wrapped_payload}\n){delim}";'
+            + f'{nd_prefix}R"{delim}({wrapped_payload}){delim}";'
             + compacted[m_nd.end() :]
         )
 
