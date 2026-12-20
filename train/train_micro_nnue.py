@@ -349,6 +349,14 @@ def export_spkm(
             if model.ft_shared is not None:
                 sh_f = model.ft_shared.weight[:768].detach().cpu().float().numpy()
                 ft_f = ft_f + np.tile(sh_f, (kb, 1))
+            # Unreachable features the packer skips: pawns on ranks 1/8, and our own king on
+            # files e-h (the king is always mirrored to files a-d).
+            ft_f = ft_f.copy()
+            for base in range(0, kb * 768, 384):
+                ft_f[base:base + 8] = 0
+                ft_f[base + 56:base + 64] = 0
+            for base in range(0, kb * 768, 768):
+                ft_f[[base + 320 + sq for sq in range(64) if sq % 8 >= 4]] = 0
             ft_syms = np.rint(ft_f * (qa / step_ft)).astype(np.int32).reshape(-1)
 
         fb_f = model.ft_bias.detach().cpu().float().numpy()
