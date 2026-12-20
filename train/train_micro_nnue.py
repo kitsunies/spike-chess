@@ -793,6 +793,14 @@ def train_micro(args: argparse.Namespace) -> int:
                         if model.ft_shared is not None:
                             l1_reg = l1_reg + model.ft_shared.weight[:-1].abs().mean()
                         loss = loss + args.l1 * l1_reg
+                    if args.rate_lambda > 0.0 and q_ft > 0:
+                        # Smooth proxy for entropy cost of the quantized FT symbols.
+                        rate_reg = torch.log2(1.0 + model.ft.weight[:-1].abs() / (float(q_ft) / args.qa)).mean()
+                        if model.ft_shared is not None:
+                            rate_reg = rate_reg + torch.log2(
+                                1.0 + model.ft_shared.weight[:-1].abs() / (float(q_ft) / args.qa)
+                            ).mean()
+                        loss = loss + args.rate_lambda * rate_reg
 
                 scaler.scale(loss).backward()
                 scaler.step(opt)
@@ -826,7 +834,8 @@ def train_micro(args: argparse.Namespace) -> int:
         dt = time.perf_counter() - t_ep
         tag = ""
         # Always export & measure compressed size on QAT epochs or best val
-        should_save = val_loss < best_val or (not args.init_pt and use_qat and ep == args.epochs)
+        # A rate-penalized fine-tune must export its last epoch: epoch 0 (the unpenalized init) usually has the best val.
+        should_save = val_loss < best_val or (use_qat and ep == args.epochs and (not args.init_pt or args.rate_lambda > 0))
         if val_loss < best_val:
             best_val = val_loss
             best_epoch = ep
@@ -917,6 +926,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--qat-start", type=int, default=0, help="Epoch to enable STE QAT (0 = 70%%)")
     ap.add_argument("--delta-keep", type=float, default=0.0, help="kb>1: keep this fraction of FT deltas (by magnitude), zero the rest")
     ap.add_argument("--l1", type=float, default=0.0, help="Optional L1 sparsity penalty on FT weights")
+    ap.add_argument("--rate-lambda", type=float, default=0.0, help="Smooth log2(1+|FT|/step) rate penalty during QAT")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--batch", type=int, default=32768)
     ap.add_argument("--lr", type=float, default=0.004)
