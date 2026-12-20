@@ -315,7 +315,7 @@ D]StI`P~bk?BfP[<nF>&S<Q'*e7D
 ~[Xph.<j;	
 i\3c'-PBd
 ASQ$h(K}0L]i$RYn?l
-0frb$_8	Vfo74+l^6)wV +/}"Yx%7M$b?rwp5-cLRJj2F~~Ckw}[>']NI<EI0n'_KM{:iM0!&qzS'laCWPT]0mX_s:1|6F.n`{Os1*4"/d+k"NhQ;7.bjPOZhm9aqLyN_}MUsym>][)~";;
+0frb$_8	Vfo74+l^6)wV +/}"Yx%7M$b?rwp5-cLRJj2F~~Ckw}[>']NI<EI0n'_KM{:iM0!&qzS'laCWPT]0mX_s:1|6F.n`{Os1*4"/d+k"NhQ;7.bjPOZhm9aqLyN_}MUsym>][)~";
 z af*ca="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";z j Q=0x0101010101010101ull;z a H=128,P=32000,b9=30000,M=29000;z I bc=-32768;z a Z[7]={100,320,330,500,900,20000,0};l cU(a c,a h,l d){g c|(h<<6)|(d<<12);}a aX(l d){g d&63;}a X(l d){g(d>>6)&63;}l aA(l d){g d>>12;}n bt(l d){g(aA(d)&4)!=0;}n ag(l d){g(aA(d)&8)!=0;}n bj(l d){g(aA(d)&12)!=0;}a aS(l d){g 1+(aA(d)&3);}
 A a L(j&c){a d=bk(c);c&=c-1;g d;}A a ak(j c){g zzp(c);}ad c6(l d){b(!d)g"0000";a c=ac,h=a4;ad e{af('a'+(c&7)),af('1'+(c>>3)),af('a'+(h&7)),af('1'+(h>>3))};b(ag(d))e+="nbrq"[aA(d)&3];g e;}j Y[64],aW[64],W[2][64],bD[64],bM[64],bg[64],ba[64],ci[8][64],bd[2][6][64],bv[16],bm[8],bT;G by[8][64],aI[64];a cv[64][64];a0 cK(){memset(aI,15,64);aI[0]=13;aI[4]=12;aI[7]=14;aI[56]=7;aI[60]=3;aI[63]=11;
 j D=0x517cc1b727220a95ull;a5 v=[&]{D+=0x9e3779b97f4a7c15ull;j p=D;p=(p^(p>>30))*0xbf58476d1ce4e5b9ull;p=(p^(p>>27))*0x94d049bb133111ebull;g p^(p>>31);};w(E,2)w(H,6)w(I,64)bd[E][H][I]=v();w(e,16)bv[e]=v();w(e,8)bm[e]=v();bT=v();w(l,8)w(r,64){G B=r<<1,m=0;q(a i=l+1;i<8;++i){m|=1u<<i;b(B&(1u<<i))a6}q(a i=l-1;i>=0;--i){m|=1u<<i;b(B&(1u<<i))a6}by[l][r]=m;}w(o,8)w(r,64){
