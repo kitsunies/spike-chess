@@ -39,6 +39,6 @@ class LichessTest(unittest.TestCase):
             data = out.read_bytes()
         self.assertEqual(len(data), 16 + 72)
         self.assertEqual(struct.unpack_from("<4sHHQ", data), (b"SPKD", 1, 72, 1))
-        self.assertEqual(struct.unpack_from("<6Bh", data, 80), (32, 1, 4, 60, 1, 0, -91))
+        self.assertEqual(struct.unpack_from("<6Bh", data, 80), (32, 1, 4, 60, 255, 0, -91))
         pieces = dict(zip(data[16:48], data[48:80]))
         self.assertEqual((pieces[4], pieces[60], pieces[28], pieces[50]), (5, 11, 0, 6))
