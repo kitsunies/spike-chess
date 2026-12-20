@@ -16,7 +16,7 @@ const RECORD: usize = 72;
 const BATCH: usize = 8192;
 
 fn usage() -> ! {
-    eprintln!("usage: spkd_convert <input.binpack> <output.spkd> [--max N] [--dump-first N] [--keep-all]");
+    eprintln!("usage: spkd_convert <input.binpack> <output.spkd> [--max N] [--dump-first N] [--keep-all] [--skip N]; output - streams to stdout");
     std::process::exit(2);
 }
 
@@ -28,12 +28,14 @@ fn main() -> io::Result<()> {
     let mut max: u64 = u64::MAX;
     let mut dump_first: u64 = 0;
     let mut keep_all = false;
+    let mut skip: u64 = 0;
     let mut skipped: u64 = 0;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
             "--max" => { i += 1; if i >= args.len() { usage(); } max = args[i].parse().unwrap_or_else(|_| usage()); }
             "--keep-all" => keep_all = true,
+            "--skip" => { i += 1; if i >= args.len() { usage(); } skip = args[i].parse().unwrap_or_else(|_| usage()); }
             "--dump-first" => { i += 1; if i >= args.len() { usage(); } dump_first = args[i].parse().unwrap_or_else(|_| usage()); }
             _ => usage(),
         }
@@ -44,10 +46,16 @@ fn main() -> io::Result<()> {
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::with_capacity(1 << 20, file);
 
-    let out_file = File::create(output)?;
-    let mut writer = BufWriter::with_capacity(1 << 20, out_file);
-    // placeholder header, patched at end
-    writer.write_all(&[0u8; 16])?;
+    // "-" streams headerless records to stdout (for filter_spkd.py - ...).
+    let to_stdout = output == "-";
+    let mut writer: Box<dyn Write> = if to_stdout {
+        Box::new(BufWriter::with_capacity(1 << 20, io::stdout().lock()))
+    } else {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(output)?);
+        w.write_all(&[0u8; 16])?; // placeholder header, patched at end
+        Box::new(w)
+    };
+    let mut rng: u64 = 0x9E3779B97F4A7C15;
 
     let start = Instant::now();
     let mut count: u64 = 0;
@@ -94,6 +102,11 @@ fn main() -> io::Result<()> {
             let p = &entry.pos;
             let stm = p.side_to_move();
             let side: u8 = stm.ordinal(); // 0=white, 1=black
+            // Stockfish random_fen_skipping: keep 1 in (skip + 1), spread over the whole file.
+            if skip > 0 {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                if rng % (skip + 1) != 0 { continue; }
+            }
             // Stockfish's default `filtered`: skip in-check and capture-best-move positions.
             let target = p.piece_at(entry.mv.to());
             if !keep_all && (p.is_checked(stm) || (target != Piece::none() && target.color() != stm)) {
@@ -160,12 +173,12 @@ fn main() -> io::Result<()> {
     hdr.extend_from_slice(&1u16.to_le_bytes());
     hdr.extend_from_slice(&(RECORD as u16).to_le_bytes());
     hdr.extend_from_slice(&count.to_le_bytes());
-    let inner = writer.into_inner().map_err(io::Error::other)?;
-    let mut f = inner;
-    f.seek(SeekFrom::Start(0))?;
-    f.write_all(&hdr)?;
-    f.flush()?;
-    drop(f);
+    drop(writer);
+    if !to_stdout {
+        let mut f = std::fs::OpenOptions::new().write(true).open(output)?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&hdr)?;
+    }
     let el = start.elapsed().as_secs_f64();
     eprintln!("done: {} positions ({} skipped in-check/capture) in {:.3}s = {:.0} pos/s (truncated_input={})", count, skipped, el, count as f64 / el.max(1e-9), truncated);
     Ok(())

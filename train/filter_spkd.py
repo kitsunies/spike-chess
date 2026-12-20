@@ -13,6 +13,7 @@ Mirrors official-stockfish/nnue-pytorch data_loader skips that SPKD can express:
 
     python filter_spkd.py in.spkd out.spkd          # filter + report
     python filter_spkd.py in.spkd --report-only     # labels/distributions only
+    spkd_convert x.binpack - | python filter_spkd.py - out.spkd --pc-hist-from sample.spkd
 """
 import argparse
 from pathlib import Path
@@ -89,9 +90,24 @@ def keep_mask(recs, pc_keep, rng, decided_score, decided_accept, wld, early=0, s
     return keep
 
 
+def chunks(src):
+    if src is not None:
+        for i in range(0, len(src), CHUNK):
+            yield np.asarray(src[i:i + CHUNK])
+        return
+    import sys
+    while buf := sys.stdin.buffer.read(CHUNK * 72):
+        while len(buf) % 72:  # pipe reads can stop mid-record
+            more = sys.stdin.buffer.read(72 - len(buf) % 72)
+            if not more:
+                raise ValueError("truncated record on stdin")
+            buf += more
+        yield np.frombuffer(buf, np.uint8).reshape(-1, 72)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument("input", type=Path)
+    cli.add_argument("input", help="SPKD file, or - for headerless records on stdin")
     cli.add_argument("output", type=Path, nargs="?")
     cli.add_argument("--report-only", action="store_true")
     cli.add_argument("--decided-score", type=int, default=1000)
@@ -100,15 +116,23 @@ def main():
     cli.add_argument("--soft-ply", type=int, default=32, help="linear acceptance up to this ply (Stockfish: 32)")
     cli.add_argument("--no-wld", action="store_true", help="disable the eval/result consistency skip")
     cli.add_argument("--no-pc-balance", action="store_true")
+    cli.add_argument("--pc-hist-from", type=Path, help="SPKD sample for the piece-count histogram (needed for -)")
     cli.add_argument("--seed", type=int, default=20261220)
     a = cli.parse_args()
-    src = records(a.input)
-    report(a.input.name, src)
-    if a.report_only:
-        return
-    if a.output is None or a.output.resolve() == a.input.resolve():
+    stream = a.input == "-"
+    if stream:
+        if a.report_only or not a.pc_hist_from:
+            cli.error("stdin input needs an output path and --pc-hist-from")
+        src = None
+        hist_src = records(a.pc_hist_from)
+    else:
+        src = hist_src = records(Path(a.input))
+        report(Path(a.input).name, src)
+        if a.report_only:
+            return
+    if a.output is None or (not stream and a.output.resolve() == Path(a.input).resolve()):
         cli.error("give a separate output path")
-    hist = np.bincount(src[:, 64], minlength=33)[:33].astype(np.float64)
+    hist = np.bincount(hist_src[:, 64], minlength=33)[:33].astype(np.float64)
     if a.no_pc_balance:
         pc_keep = np.ones(33)
     else:
@@ -120,8 +144,7 @@ def main():
     kept = 0
     with a.output.open("xb") as f:
         f.write(HEADER.pack(b"SPKD", 1, 72, 0))
-        for i in range(0, len(src), CHUNK):
-            chunk = np.asarray(src[i:i + CHUNK])
+        for chunk in chunks(src):
             sel = chunk[keep_mask(chunk, pc_keep, rng, a.decided_score, a.decided_accept, not a.no_wld,
                                          a.early_ply, a.soft_ply)]
             sel.tofile(f)
