@@ -42,6 +42,13 @@ def main(path, spkm):
     assert net["kb"] == 1 and not net["pw"], "only kb=1 SCReLU nets fit the minified code"
     fixed = {k: net[k] for k in ("qa", "qb", "sc", "sout")}
     assert fixed == {"qa": 128, "qb": 64, "sc": 400, "sout": 1}, f"minified code assumes these: {fixed}"
+    # Zero unreachable features (pawns on ranks 1/8, mirrored own king on files e-h);
+    # older trainer exports left them nonzero and the codec skips them.
+    ft = net["ft_syms"].reshape(768, net["H"]).copy()
+    dead = [c * 384 + sq for c in (0, 1) for sq in range(64) if sq < 8 or sq >= 56]
+    dead += [320 + sq for sq in range(64) if sq % 8 >= 4]
+    ft[dead] = 0
+    net["ft_syms"] = ft.reshape(1, -1)
     payload = pack_64k.encode_spkm_codec4f(net, wrap_col=100000)
     d = next(d for d in "~#@$%^&*+=:;?!|" + string.ascii_letters + string.digits if f'){d}"' not in payload)
 
