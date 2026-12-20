@@ -55,3 +55,10 @@ Rate-penalized QAT, coarser steps and codec work all trade accuracy for bytes at
 - A 40-game alternating-color screen at 30 ms per move scored 5 wins, 16 losses and 19 draws for H128 step 6 against shipped H96. The point estimate was -98 Elo. Do not ship it.
 - Removing nine unused standard-library includes from `cpp/spike_64k.cpp` reduced the generated H128 source by 146 B. The generated file remained warning-clean and passed the UCI checks. This is a template improvement only and does not change `cpp/spike_submit.cpp`.
 - A first H128 fixed-decoder prototype did not preserve NNUE parity, so it remains unimplemented.
+
+## Spare-byte follow-up (2026-12-21)
+- H112 at 62,863 B initially scored +35 Elo in a 40-game screen against shipped H96, then scored 32 wins, 34 losses and 54 draws in 120 games, about -6 Elo. The short result was noise.
+- An aggressively compressed H112 artifact at 53,357 B scored 12 wins, 15 losses and 13 draws in 40 games, about -26 Elo.
+- An alternate H128 artifact at 65,034 B scored 5 wins, 16 losses and 19 draws in 40 games, about -98 Elo.
+- The existing external search-optimization candidate was not accepted. It produced a non-UCI `static eval` line during the protocol check and lost 0-38-2 in a short match against the shipped engine.
+- There is no measured 50 Elo gain from using the current 3,180-byte headroom. Keep the H96 submission.
