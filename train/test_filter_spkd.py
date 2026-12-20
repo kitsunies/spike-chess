@@ -47,6 +47,11 @@ class FilterTest(unittest.TestCase):
         self.assertFalse(keep[:1000].any())
         self.assertTrue(keep[1000:].all())
 
+    def test_hard_ply_skip_without_soft_window(self):
+        r = recs(100, 255, 0)
+        r[:, 69] = 30
+        self.assertFalse(fs.keep_mask(r, np.ones(33), np.random.default_rng(3), 0, 1, False, 40, 32).any())
+
     def test_decided_skip(self):
         keep = fs.keep_mask(recs(4000, 255, 1500), np.ones(33), np.random.default_rng(1), 1000, 0.3, False)
         self.assertAlmostEqual(keep.mean(), 0.3, delta=0.05)

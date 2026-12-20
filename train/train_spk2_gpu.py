@@ -437,7 +437,7 @@ def validate_outcome_blend(records: np.ndarray, wdl_weight: float) -> None:
         return
     outcomes = records[:, 68]
     known = outcomes <= 2
-    if np.all(outcomes[known] == 1):
+    if known.any() and np.all(outcomes[known] == 1):
         raise ValueError(
             "Every known SPKD outcome is a draw, the old eval-only placeholder. "
             "Repack eval-only data with outcome=255 (unknown), or use --wdl 0."
@@ -1046,7 +1046,7 @@ def fit_target_k(
     cp_w = np.where(cp_u16 >= 32768, cp_u16 - 65536, cp_u16).astype(np.float64)
     known = sub[:, 68] <= 2
     if not known.any():
-        raise ValueError("Cannot fit K: no records carry a game result (outcome byte <= 2).")
+        return float("nan"), 0  # eval-only data: nothing to fit K against
     cp_w = cp_w[known]
     wdl_w = sub[known, 68].astype(np.float64) * 0.5
 
@@ -1209,7 +1209,7 @@ def train_model(
 
     # Report empirical optimal K (up to 500k samples); adopt if --fit-k is enabled
     k_opt, k_n = fit_target_k(records, loss_power=loss_power, max_samples=500_000)
-    if fit_k:
+    if fit_k and k_n:
         target_k = k_opt
     print(
         f"[DATA] Empirical optimal K={k_opt:.2f} (on {k_n:,} samples, p={loss_power:g}) "

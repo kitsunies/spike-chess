@@ -252,7 +252,7 @@ def _encode_rans_b94(syms: list[int] | np.ndarray) -> str:
 
 def _pick_raw_delim(wrapped_payload: str) -> str:
     """Choose a 1-char (or 2-char fallback) C++ raw-string delimiter absent from payload."""
-    cands = "~#@$%^&*+=:;?!|" + string.ascii_letters + string.digits
+    cands = "~#%^&*+=:;?!|" + string.ascii_letters + string.digits  # g++ rejects @ and $
     for d in cands:
         if f'){d}"' not in wrapped_payload:
             return d
@@ -336,6 +336,9 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
     parts.append(_encode_rans_b94(np.concatenate([fb_orig, ow_diff.reshape(-1)])))
     payload = "".join(parts)
     assert all(1 <= ord(c) <= 127 and ord(c) != 13 for c in payload), "Payload contains non-Base125 char"
+    # g++ folds backslash + horizontal whitespace + newline even inside raw strings, which would
+    # silently drop bytes. ponytail: rare (~0.2% of nets); retrain/reseed if it fires.
+    assert not re.search(r"\\[ \t\v\f]+\n", payload), "payload has backslash-whitespace-newline"
 
     # Bit-exact self-verification mirroring C++ nload() line-for-line (with line wrapping!)
     wrapped = payload

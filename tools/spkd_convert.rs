@@ -102,6 +102,8 @@ fn main() -> io::Result<()> {
             let p = &entry.pos;
             let stm = p.side_to_move();
             let side: u8 = stm.ordinal(); // 0=white, 1=black
+            // VALUE_NONE (32002) marks an unscored position; nnue-pytorch skips it too.
+            if entry.score == 32002 { continue; }
             // Stockfish random_fen_skipping: keep 1 in (skip + 1), spread over the whole file.
             if skip > 0 {
                 rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
@@ -136,13 +138,14 @@ fn main() -> io::Result<()> {
             let res_white = if stm == Color::White { entry.result } else { -entry.result };
             rec[68] = (res_white.clamp(-1, 1) + 1) as u8;
             rec[69] = entry.ply.min(255) as u8; // game ply, used by filter_spkd.py early-ply skip
-            let score_stm = entry.score as i32;
+            // Binpack scores are Stockfish internal units (208 = 1 pawn); SPKD stores centipawns.
+            let score_stm = (entry.score as i32 * 100 + if entry.score >= 0 { 104 } else { -104 }) / 208;
             let cp_white_raw = if stm == Color::White { score_stm } else { -score_stm };
             let cp_white = cp_white_raw.clamp(-1500, 1500) as i16;
 
             if count < dump_first {
                 let fen = p.fen().unwrap_or_else(|_| String::from("<fen-error>"));
-                println!("DUMP {} {} cp_white={}", count, fen, cp_white);
+                eprintln!("DUMP {} {} cp_white={}", count, fen, cp_white);
             }
 
             rec[70..72].copy_from_slice(&cp_white.to_le_bytes());

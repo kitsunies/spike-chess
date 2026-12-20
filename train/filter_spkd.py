@@ -77,8 +77,8 @@ def report(name, recs):
 def keep_mask(recs, pc_keep, rng, decided_score, decided_accept, wld, early=0, soft=0):
     keep = rng.random(len(recs)) < pc_keep[np.minimum(recs[:, 64], 32)]
     ply = recs[:, 69].astype(np.float64)
-    if soft > early:
-        accept = np.clip((ply - early) / (soft - early), 0, 1)
+    if early > 0 or soft > 0:
+        accept = np.clip((ply - early) / max(soft - early, 1), 0, 1)  # hard skip below early
         keep &= (ply == 0) | (rng.random(len(recs)) < accept)
     cp = cp_of(recs)
     if decided_score > 0:

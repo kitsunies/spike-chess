@@ -50,7 +50,7 @@ def main(path, spkm):
     ft[dead] = 0
     net["ft_syms"] = ft.reshape(1, -1)
     payload = pack_64k.encode_spkm_codec4f(net, wrap_col=100000)
-    d = next(d for d in "~#@$%^&*+=:;?!|" + string.ascii_letters + string.digits if f'){d}"' not in payload)
+    d = next(d for d in "~#%^&*+=:;?!|" + string.ascii_letters + string.digits if f'){d}"' not in payload)
 
     def fix(x):
         for old, new in DECODER:
