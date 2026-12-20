@@ -201,6 +201,17 @@ class MicroNnue(nn.Module):
         return (feat * w_sel).sum(dim=1) + b_sel
 
     @torch.no_grad()
+    def initialize_codebook_(self) -> None:
+        if self.codebook is None:
+            return
+        vals = [self.ft.weight[:-1].reshape(-1), self.ft_bias.reshape(-1), self.out_w.reshape(-1)]
+        if self.ft_shared is not None:
+            vals.append(self.ft_shared.weight[:-1].reshape(-1))
+        all_vals = torch.cat(vals)
+        q = torch.linspace(0.0, 1.0, self.codebook.numel(), device=all_vals.device)
+        self.codebook.copy_(torch.quantile(all_vals, q))
+
+    @torch.no_grad()
     def project_codebook_(self) -> None:
         if self.codebook is None:
             return
@@ -713,7 +724,14 @@ def train_micro(args: argparse.Namespace) -> int:
 
     if args.init_pt:
         checkpoint = torch.load(args.init_pt, map_location="cpu", weights_only=True)
-        model.load_state_dict(checkpoint["model"], strict=True)
+        state = checkpoint["model"]
+        if model.codebook is not None and "codebook" not in state:
+            state = dict(state)
+            state["codebook"] = model.codebook.detach().clone()
+        model.load_state_dict(state, strict=True)
+    if model.codebook is not None:
+        model.initialize_codebook_()
+        model.project_codebook_()
 
     kb_lut, mir_lut = build_micro_luts(args.kb, device)
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16

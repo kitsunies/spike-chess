@@ -42,3 +42,10 @@ Rate-penalized QAT, coarser steps and codec work all trade accuracy for bytes at
 - `--codebook 16` projects quantized symbols onto 16 learned-style scalar levels. On `m11_ft9019.spkm`, source size fell from 54,061 B to 43,080 B with the generic decoder, or 43,074 B with the fixed decoder.
 - A 20-game 30 ms self-play match against the unprojected net scored 10-10 with no draws. The point estimate is 0 Elo, with a 95% binomial interval of about +/-148 Elo.
 - This was a post-quantization proxy. PyTorch is not installed in this checkout, so no fresh gradient-trained codebook net or independent validation loss was produced.
+
+## Real codebook fine-tune (2026-12-21)
+- Installed isolated CPU PyTorch on the external NVMe and fine-tuned the H96 ft96 checkpoint with `--codebook-size 16` for four epochs on the 300,678-position local SPKD set.
+- On the identical 6,013-position validation tail, the unmodified ft96 checkpoint scored 0.009058 and the codebook net scored 0.013720. Lower is better, so the codebook lost 0.004662 validation loss.
+- Packed source was 60,568 B for ft96 and 58,129 B for the codebook net, saving 2,439 B.
+- A 20-game alternating-color match at 30 ms per move scored 10 wins, 9 losses and 1 draw for the codebook net, an estimated +17 Elo. The sample is too small for a reliable rating claim.
+- Do not ship this net. Its validation loss is materially worse despite the small source saving.
