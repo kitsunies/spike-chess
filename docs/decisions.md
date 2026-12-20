@@ -49,3 +49,9 @@ Rate-penalized QAT, coarser steps and codec work all trade accuracy for bytes at
 - Packed source was 60,568 B for ft96 and 58,129 B for the codebook net, saving 2,439 B.
 - A 20-game alternating-color match at 30 ms per move scored 10 wins, 9 losses and 1 draw for the codebook net, an estimated +17 Elo. The sample is too small for a reliable rating claim.
 - Do not ship this net. Its validation loss is materially worse despite the small source saving.
+
+## H128 step 6 and template size check (2026-12-21)
+- The full-corpus H128 step 6 artifact packs with the current Codec 4f tool to 65,270 B, leaving 266 B under the 65,536 B cap. It compiles cleanly and passes 19/19 NNUE parity.
+- A 40-game alternating-color screen at 30 ms per move scored 5 wins, 16 losses and 19 draws for H128 step 6 against shipped H96. The point estimate was -98 Elo. Do not ship it.
+- Removing nine unused standard-library includes from `cpp/spike_64k.cpp` reduced the generated H128 source by 146 B. The generated file remained warning-clean and passed the UCI checks. This is a template improvement only and does not change `cpp/spike_submit.cpp`.
+- A first H128 fixed-decoder prototype did not preserve NNUE parity, so it remains unimplemented.

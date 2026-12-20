@@ -2,20 +2,11 @@
 #if defined(__GNUC__)&&!defined(__clang__)
 #pragma GCC optimize("O3")
 #endif
-#include<algorithm>
-#include<bit>
-#include<cctype>
 #include<chrono>
 #include<cmath>
 #include<cstdint>
-#include<cstdlib>
 #include<cstring>
 #include<iostream>
-#include<new>
-#include<sstream>
-#include<string>
-#include<utility>
-#include<vector>
 #if defined(__x86_64__)&&defined(__GNUC__)&&!defined(__clang__)&&defined(__GLIBC__)&&(__GNUC__>=11)
 #define TC __attribute__((target_clones("default","arch=x86-64-v3")))
 #else
