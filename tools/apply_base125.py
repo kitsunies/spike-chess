@@ -34,12 +34,26 @@ def shape(code, h, sft):
     return code.replace("bW*@@", f"bW*{old_h}")
 
 
-def main(path, spkm):
+def parse_ob(spec, code, net_ob):
+    if spec == "net":
+        return list(net_ob)
+    if spec == "keep":
+        m = re.search(r"\b[A-Za-z_]\w*\[8\]=\{(-?\d+(?:,-?\d+){7})\}", code)
+        assert m, "target code has no 8-entry output-bias array"
+        return [int(v) for v in m.group(1).split(",")]
+    vals = [int(v) for v in spec.split(",")]
+    assert len(vals) == 8, "--ob needs 8 comma-separated integers"
+    return vals
+
+def main(path, spkm, ob_spec="net"):
+
     s = open(path, encoding="utf-8").read()
     m = re.search(r'ND=R"(.)\(', s)
     a, b = m.start(), s.index(f'){m.group(1)}";', m.end()) + 4
     net = pack_64k.load_spkm(spkm)
     assert net["kb"] == 1 and not net["pw"], "only kb=1 SCReLU nets fit the minified code"
+    ob = parse_ob(ob_spec, s, net["ob"])
+    print(f"USING OUTPUT BIAS ob={ob} ({ob_spec})")
     fixed = {k: net[k] for k in ("qa", "qb", "sc", "sout")}
     assert fixed == {"qa": 128, "qb": 64, "sc": 400, "sout": 1}, f"minified code assumes these: {fixed}"
     # Zero unreachable features (pawns on ranks 1/8, mirrored own king on files e-h);
@@ -60,6 +74,9 @@ def main(path, spkm):
     pre, post = fix(s[:a]), fix(s[b:])
     assert "*94" not in pre + post and ">32" not in pre + post, "decoder not fully patched"
     code = shape(pre + "\0" + post, net["H"], net["sft"])
+    # Biases go in after shape(): its literal remap would otherwise rewrite a bias equal to 96/192/1536/73728.
+    code, n = re.subn(r"(\b[A-Za-z_]\w*\[8\]=\{)-?\d+(?:,-?\d+){7}(\})", lambda m: m.group(1) + ",".join(map(str, ob)) + m.group(2), code, count=1)
+    assert n == 1, "output-bias array not found"
     pre, post = code.split("\0")
     out = pre + f'ND=R"{d}(' + payload + f'){d}";' + post
     open(path, "w", encoding="utf-8", newline="").write(out)
@@ -67,4 +84,8 @@ def main(path, spkm):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("path"); ap.add_argument("spkm"); ap.add_argument("--ob", default="net", choices=None)
+    args = ap.parse_args()
+    main(args.path, args.spkm, args.ob)

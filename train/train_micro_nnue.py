@@ -730,6 +730,19 @@ def train_micro(args: argparse.Namespace) -> int:
     gstep = 0
 
     # Score the starting weights on the new validation set before updating them.
+    delta_mask = None
+    if args.delta_keep > 0 and model.ft_shared is not None:
+        # Keep only the largest per-king-bucket deltas so the kb>1 net packs near the kb=1 size.
+        with torch.no_grad():
+            d = model.ft.weight[:-1].abs()
+            assert 0 < args.delta_keep <= 1, "--delta-keep must be in (0, 1]"
+            k = max(1, int(d.numel() * args.delta_keep))
+            # topk keeps exactly k even when many deltas tie at zero.
+            delta_mask = torch.zeros_like(d).flatten()
+            delta_mask[d.flatten().topk(k).indices] = 1
+            delta_mask = delta_mask.view_as(d)
+            model.ft.weight[:-1].mul_(delta_mask)
+        print(f"[DELTA] keeping {int(delta_mask.sum())}/{d.numel()} king-bucket deltas", flush=True)
     for ep in range(0 if args.init_pt else 1, args.epochs + 1):
         t_ep = time.perf_counter()
         model.train()
@@ -785,6 +798,9 @@ def train_micro(args: argparse.Namespace) -> int:
                 scaler.step(opt)
                 scaler.update()
                 model.clamp_weights_()
+                if delta_mask is not None:
+                    with torch.no_grad():
+                        model.ft.weight[:-1].mul_(delta_mask)
 
                 tr_loss_sum += float(loss.item())
                 tr_batches += 1
@@ -899,6 +915,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--step-ft", type=int, default=2)
     ap.add_argument("--step-out", type=int, default=1)
     ap.add_argument("--qat-start", type=int, default=0, help="Epoch to enable STE QAT (0 = 70%%)")
+    ap.add_argument("--delta-keep", type=float, default=0.0, help="kb>1: keep this fraction of FT deltas (by magnitude), zero the rest")
     ap.add_argument("--l1", type=float, default=0.0, help="Optional L1 sparsity penalty on FT weights")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--batch", type=int, default=32768)

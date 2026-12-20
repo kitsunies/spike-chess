@@ -271,7 +271,11 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
     H = int(m["H"])
     qa = int(m["qa"])
     sout = int(m["sout"])
-    ft_orig: np.ndarray = m["ft_syms"]  # type: ignore[assignment]
+    ft_orig: np.ndarray = np.asarray(m["ft_syms"], dtype=np.int32).copy()  # type: ignore[arg-type]
+    # Zero unreachable pawn ranks and mirrored own-king files before delta coding.
+    dead = [c * 384 + sq for c in (0, 1) for sq in range(64) if sq < 8 or sq >= 56]
+    dead += [320 + sq for sq in range(64) if sq % 8 >= 4]
+    ft_orig[:, np.asarray(dead)[:, None] * H + np.arange(H)] = 0
     fb_orig: np.ndarray = m["fb_syms"]  # type: ignore[assignment]
     ow_orig: np.ndarray = m["ow_syms"]  # type: ignore[assignment]
 
@@ -726,7 +730,8 @@ _RESERVED_IDENTS: frozenset[str] = frozenset({
     "memcpy", "memset", "memcmp", "strchr", "strtoll", "strlen", "tolower",
     "size", "empty", "clear", "begin", "end", "first", "second", "swap",
     "assign", "push_back", "c_str",
-    "__builtin_prefetch", "__attribute__", "always_inline", "target_clones",
+    "__builtin_prefetch", "__builtin_ctzll", "__builtin_popcountll", "__attribute__", "always_inline", "target_clones",
+    "zz0", "zzp", "zzrr",
     "__restrict__",
     # Pre-defined macros handled explicitly
     "TC", "AI", "RS", "F", "RT", "Z", "B1", "CL", "EI",
@@ -1563,10 +1568,11 @@ def main() -> int:
     ap.add_argument("--b91", default="", help="Optional weights file (.spkm auto-detected, or pre-encoded Base94 string)")
     ap.add_argument("--arch", choices=["auto", "screlu", "pairwise", "both"], default="auto")
     ap.add_argument("--kb", choices=["auto", "1", "multi"], default="auto")
+    ap.add_argument("--ob", default="net", help="output bucket biases: net or 8 comma-separated integers")
     ap.add_argument("--keep-fallback", action="store_true")
     ap.add_argument("--no-minify", action="store_true")
     ap.add_argument("--out", default="cpp/spike_submit.cpp")
-    ap.add_argument("--max-bytes", type=int, default=64000, help="Hard byte limit (default 64000)")
+    ap.add_argument("--max-bytes", type=int, default=65536, help="Hard byte limit (default 65536)")
     ap.add_argument("--wrap-nd", type=int, default=400, help="Wrap ND raw string lines at this column width")
     ap.add_argument("--max-line", type=int, default=400, help="Wrap packed C++ code lines at this column width")
     ap.add_argument("--codec", choices=["4f"], default="4f", help="Codec 4f = 6-ctx Base94 rANS + unreachable skip + ow diff")
@@ -1604,7 +1610,12 @@ def main() -> int:
         sft_c = int(spkm_model["sft"])
         nsout_c = int(spkm_model["sout"])
         sc_c = int(spkm_model["sc"])
-        ob_c: list[int] = spkm_model["ob"]  # type: ignore[assignment]
+        ob_c: list[int] = list(spkm_model["ob"])  # type: ignore[arg-type]
+        if args.ob != "net":
+            ob_c = [int(v) for v in args.ob.split(",")]
+            assert len(ob_c) == 8, "--ob needs 8 comma-separated integers"
+            spkm_model["ob"] = ob_c
+        print(f"USING OUTPUT BIAS ob={ob_c} ({args.ob})")
         if ((qa_c & (qa_c - 1)) | (qb_c & (qb_c - 1))) == 0:
             nsa_c = (qa_c & -qa_c).bit_length() - 1
             nsab_c = nsa_c + (qb_c & -qb_c).bit_length() - 1
