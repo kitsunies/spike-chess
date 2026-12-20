@@ -364,7 +364,10 @@ b(k==1&&((W[0][d]>>c)&1))a1
 a f=b7(e,c,d,k);b(k==0){a x=cW(e,c,d);cB[f]=G(x);b(!x&&((W[0][d]>>c)&1))h(f,0);}u((d>>3)==6&&cQ(e,c,d))h(f,0);}}aa(B<C){a f=cr[B++],k=f&1,t=f>>1,v=t%48;t/=48;a c=t%64,e=t/64,d=cz(v),i=c1[f]+1;b(k==0){b(!((W[0][d]>>c)&1)){q(j l=Y[e];l;){a an=L(l);b(an==c||an==d||((Y[c]>>an)&1))a1 h(b7(an,c,d,1),i);}}a r=d-8;b((d>>3)>=2&&r!=e&&r!=c&&!((W[0][r]>>c)&1))h(b7(e,c,r,1),i);b((d>>3)==3){a o=d-16,y=d-8;
 b(o!=e&&o!=c&&y!=e&&y!=c&&!((W[0][o]>>c)&1))h(b7(e,c,o,1),i);
 }}a8{q(j l=Y[c];l;){a m=L(l);b(m==e||m==d||((Y[e]>>m)&1))a1 a p=b7(e,m,d,0);b((bG[p>>3]>>(p&7))&1)a1 b(--cB[p]==0)h(p,i);}}}}A a cH(a3,a&f){f=0;b(ak(c.U)!=3)s j d=c.k[0][0]|c.k[1][0];b(!d||(d&(d-1)))s cZ();a p,e,i,l,m;b(c.k[0][0]){l=0;p=c.az(0);e=c.az(1);i=bk(d);m=c.o==0;}a8{l=1;p=c.az(1)^56;e=c.az(0)^56;i=bk(d)^56;m=c.o==1;}a h=b7(p,e,i,m);b(!((bG[h>>3]>>(h&7))&1))g 1;f=c1[h];b(a(c.ao)+f+1>=100)s
-g c.o==l?2:3;}A a bO(a3){a f=0,e=cH(c,f);b(e==1)s b(e>=2){a h=ab(950-f*10,300,950);g e==2?h:-h;}a d=ct(c),i=ak(c.k[0][1]|c.k[1][1]|c.k[0][2]|c.k[1][2])*3+ak(c.k[0][3]|c.k[1][3])*5+ak(c.k[0][4]|c.k[1][4])*9;d=d*(540+i*3)/1024;g c.ao>12?d*a9(100,200-a(c.ao))/200:d;}A j cJ(a3){g c.b0^bd[0][5][c.az(0)]^bd[1][5][c.az(1)];}A a cN(a3,a d){
+g c.o==l?2:3;}
+inline int egs_scale(const R&egs_b,int egs_v){int egs_w=egs_v>0?egs_b.o:!egs_b.o,egs_l=!egs_w;auto egs_np=[&](int egs_x){return zzp(egs_b.k[egs_x][1]|egs_b.k[egs_x][2])*3+zzp(egs_b.k[egs_x][3])*5+zzp(egs_b.k[egs_x][4])*9;};int egs_sw=egs_np(egs_w),egs_sl=egs_np(egs_l);if(!egs_b.k[egs_w][0]&&egs_sw-egs_sl<=3-!!egs_b.k[egs_w][4])return egs_sw<=3?4:8;
+if(egs_sw==3&&egs_sl==3&&egs_b.k[egs_w][2]&&egs_b.k[egs_l][2]&&!(egs_b.k[egs_w][2]&0x55AA55AA55AA55AAull)!=!(egs_b.k[egs_l][2]&0x55AA55AA55AA55AAull))return 24;return 64;}
+A a bO(a3){a f=0,e=cH(c,f);b(e==1)s b(e>=2){a h=ab(950-f*10,300,950);g e==2?h:-h;}a d=ct(c),i=ak(c.k[0][1]|c.k[1][1]|c.k[0][2]|c.k[1][2])*3+ak(c.k[0][3]|c.k[1][3])*5+ak(c.k[0][4]|c.k[1][4])*9;d=d*(540+i*3)/1024;d=d*egs_scale(c,d)/64;g c.ao>12?d*a9(100,200-a(c.ao))/200:d;}A j cJ(a3){g c.b0^bd[0][5][c.az(0)]^bd[1][5][c.az(1)];}A a cN(a3,a d){
 a e=c.o,h=e?56:0,f=p.m[e][c.b0&aj]+p.o[e][cJ(c)&aj]*3/4+(p.p[e][0][c.b5[0]&aj]+p.p[e][1][c.b5[1]&aj])*3/4+(p.r[e][c.bF&aj]+p.t[e][c.bC&aj])/2;b(d>=1&&D[d-1]!=6)f+=p.v[D[d-1]][T[d-1]^h]/2;b(d>=2&&D[d-2]!=6){f+=p.x[D[d-2]][T[d-2]^h]/3;b(D[d-1]!=6)f+=p.y[D[d-2]][T[d-2]^h][D[d-1]][T[d-1]^h]/2;}g f/bW;}A a bL(a3,a e,a d){g ab(e+cN(c,d),-M+100,M-100);}
 a0 aD(I&c,a e,a d){c=ab((c*(256-d)+e*d)/256,-bE,bE);}a0 cO(a3,a d,a f,a k){a i=c.o,j=i?56:0,h=a7(24,(f*f+2*f+1)/3),e=ab(k*bW,-bE,bE);aD(p.m[i][c.b0&aj],e,h);aD(p.o[i][cJ(c)&aj],e,h);aD(p.p[i][0][c.b5[0]&aj],e,h);aD(p.p[i][1][c.b5[1]&aj],e,h);aD(p.r[i][c.bF&aj],e,h);aD(p.t[i][c.bC&aj],e,h);b(d>=1&&D[d-1]!=6)aD(p.v[D[d-1]][T[d-1]^j],e,h);b(d>=2&&D[d-2]!=6){aD(p.x[D[d-2]][T[d-2]^j],e,h);
 b(D[d-1]!=6)aD(p.y[D[d-2]][T[d-2]^j][D[d-1]][T[d-1]^j],e,h);
@@ -393,19 +396,29 @@ b(ap)s
 b(I>K){
 K=I;F=d;b(I>v){v=I;b(ay){bR=d;bK=I;}b(Q&&i<H){be[i][0]=d;a aP=i+1<H?a7(aZ[i+1],H-i-2):0;b(aP>0)memcpy(&be[i][1],&be[i+1][0],aP*2);aZ[i]=1+aP;}b(I>=k){a Y=a7(2000,f*160);b(ax){b(i<H&&p.c[i][0]!=d){p.c[i][1]=p.c[i][0];p.c[i][0]=d;}b(U)p.d[aX(U)][X(U)]=d;bh(p.e[c.o][ac][a4],Y);cD(i,m*64+a4,Y,c.o);cj(c,m,a4,Y);
 w(am,b0){l aI=aL[am].first;bh(p.e[c.o][aX(aI)][X(aI)],-Y);cD(i,aL[am].second*64+X(aI),-Y,c.o);cj(c,aL[am].second,X(aI),-Y);}
-}u(bt(d)&&m<6&&r<6)bh(p.f[c.o][m][a4][r],Y);w(am,aM)bh(p.f[c.o][az[am].m][az[am].h][az[am].r],-Y);a6}}}b(ax&&b0<64)aL[b0++]={d,m};u(bt(d)&&m<6&&r<6&&aM<32)az[aM++]={m,a4,r};}b(!an)g Z?v:(E?-b9+i:0);b(!Z){G W=K>=k?2:(K>bD?1:3);cI(c.t,F,K,E?bc:bf,f,W,i);b(!E&&!(F&&bj(F))&&abs(K)<M&&(W==1||(W==2&&K>L)||(W==3&&K<L)))cO(c,i,f,K-L);}g K;}bu l cR(a3,z ar<j>&v){al=aY=0;ap=0;
+}u(bt(d)&&m<6&&r<6)bh(p.f[c.o][m][a4][r],Y);w(am,aM)bh(p.f[c.o][az[am].m][az[am].h][az[am].r],-Y);a6}}}b(ax&&b0<64)aL[b0++]={d,m};u(bt(d)&&m<6&&r<6&&aM<32)az[aM++]={m,a4,r};}b(!an)g Z?v:(E?-b9+i:0);b(!Z){G W=K>=k?2:(K>bD?1:3);cI(c.t,F,K,E?bc:bf,f,W,i);b(!E&&!(F&&bj(F))&&abs(K)<M&&(W==1||(W==2&&K>L)||(W==3&&K<L)))cO(c,i,f,K-L);}g K;}
+double tm_bmc=0,tm_prev_red=0.85,tm_last_red=0.85,tm_opt=1;int tm_lbd=0,tm_prev_sc=0,tm_last_sc=0,tm_has_prev=0,tm_it[128];
+inline void tm_alloc(long long tm_t,long long tm_inc,long long tm_mtg_in,int tm_ply,double*tm_o){
+long long tm_mtg=tm_mtg_in>0?std::min(tm_mtg_in,50ll):50;double tm_tl=std::max(1.0,tm_t+tm_inc*(tm_mtg-1.0)-10.0*(2.0+tm_mtg)),tm_os,tm_ms;tm_tl=std::max(tm_tl,tm_t*0.5);
+if(tm_mtg_in>0){tm_os=std::min((0.88+tm_ply/116.4)/tm_mtg,0.88*tm_t/tm_tl);tm_ms=std::min(6.3,1.5+0.11*tm_mtg);}
+else{double tm_lg=std::log10(std::max(tm_t,1ll)/1000.0),tm_oc=std::min(0.00308+0.000319*tm_lg,0.00506),tm_mc=std::max(3.39+3.01*tm_lg,2.93);
+tm_os=std::min(0.0122+std::pow(tm_ply+2.95,0.462)*tm_oc,0.213*tm_t/tm_tl);tm_ms=std::min(6.64,tm_mc+tm_ply/12.0);}
+tm_opt=std::max(1.0,tm_os*tm_tl*(tm_ply<24?0.55+tm_ply*0.01875:1.0));tm_o[0]=tm_opt;tm_o[1]=std::max(5.0,std::min(0.825*tm_t-50.0,tm_ms*tm_opt)-10.0);tm_bmc=0;tm_lbd=0;}
+inline long long tm_target(int tm_d,int tm_sc,int tm_stab,double tm_eff){
+tm_it[tm_d&127]=tm_sc;tm_bmc*=0.5;if(tm_d>1&&!tm_stab){tm_bmc+=1;tm_lbd=tm_d;}tm_last_sc=tm_sc;
+int tm_ref=tm_has_prev?tm_prev_sc:tm_sc,tm_old=tm_d>=4?tm_it[(tm_d-3)&127]:tm_sc;
+double tm_fe=std::clamp((11+2.0*(tm_ref-tm_sc)+(tm_old-tm_sc))/100.0,0.58,1.667),tm_tr=tm_lbd+8<tm_d?1.495:0.687;tm_last_red=tm_tr;
+return (long long)(tm_opt*tm_fe*((1.48+tm_prev_red)/(2.17*tm_tr))*std::min(2.5,1.0+1.88*tm_bmc)*(tm_eff>=0.93?0.76:1.0));}
+bu l cR(a3,z ar<j>&v){al=aY=0;ap=0;
 bf(p.e);bf(p.f[0]);bf(p.f[1]);bf(p.k);b(!(aP&3)){bf(p.h);bf(p.i);}b1(p.c);b1(bB);q(a&T:D)T=6;b1(bn);bl=0;b1(b8);aE=0;j N=v.aV>880?v.aV-880:0;q(j e=N;e<v.aV;++e)bZ[aE++]=v[e];cq(c);aP=(aP+1)&63;aK G,o;aF<0>(c,G);w(e,G.x){l d=G.d[e];b(!as.b3&&find(as.begin(),as.end(),d)==as.end())a1 R S=c;b(S.aJ(d))o.cd(d);}b(!o.x)s
 l h=o.d[0],K=0;a C=0,r=0,I=0,Q=(o.x==1&&!ax&&aH<(1ll<<59))?1:((o.x==1&&bs>4)?4:a7(bs,H-2));q(a f=1;f<=Q;++f){aY=0;bR=0;bK=-P;a B;b(f>=5&&abs(r)<M-100){a i=14,m=a9(-P,r-i),k=a7(P,r+i),t=f;q(;;){B=at(c,t,0,m,k,1,0,0);b(ap)a6 b(B<=m){k=(m+k)/2;m=a9(-P,B-i);t=f;}u(B>=k){k=a7(P,B+i);b(t>1)--t;}a8 a6 i+=i/2+12;b(i>1200){m=-P;k=P;}}}a8 B=at(c,f,0,-P,P,1,0,0);b(ap){b(bR&&(f==1||bK>C)){h=bR;C=bK;}a6}
 b(aZ[0]>0&&be[0][0])h=be[0][0];
 b(h==K)++I;a8{I=0;K=h;}
-a E=r-B;C=r=B;O F=ch();ah"info depth "<<f<<" seldepth "<<aY<<" score ";b(abs(B)>=M){a J=(b9-abs(B)+1)/2;ah"mate "<<(B>0?J:-J);}a8 ah"cp "<<B;ah" nodes "<<al<<" nps "<<al*1000/a9(1ll,F)<<" time "<<F;b(aZ[0]>0){ah" pv";w(e,a7(aZ[0],16))ah' '<<c6(be[0][e]);}cout aN b(!ax&&aH<(1ll<<59)){double L=al?double(b8[(aX(h)<<6)|X(h)])/al:0.5;double y=f>=7?ab(1.5-L,0.55,1.35):1.0;b(I>=5&&E<=10)y*=0.85;
-b(E>=35)y*=1.45;
-b(E>=80)y*=1.45;
-b(F>=a7(aL,O(aH*y)))a6
+a E=r-B;C=r=B;O F=ch();ah"info depth "<<f<<" seldepth "<<aY<<" score ";b(abs(B)>=M){a J=(b9-abs(B)+1)/2;ah"mate "<<(B>0?J:-J);}a8 ah"cp "<<B;ah" nodes "<<al<<" nps "<<al*1000/a9(1ll,F)<<" time "<<F;b(aZ[0]>0){ah" pv";w(e,a7(aZ[0],16))ah' '<<c6(be[0][e]);}cout aN b(!ax&&aH<(1ll<<59)){b(F>=a7(aL,O(tm_target(f,B,I,al?double(b8[(aX(h)<<6)|X(h)])/al:0.5))))a6
 }b(B>=M&&f>=6)a6}g h;}a main(){ios::sync_with_stdio(0);cin.tie(0);cK();cL();R c,Y;c.bJ(ca);ar<j>K{c.t},Z;n T=1,V=0,E=0;ad ap,C;aa(getline(cin,ap)){istringstream aM(ap);ar<ad>i;q(ad aw;aM>>aw;)i.b2(std::move(aw));b(i.b3)a1 a x=i.aV;z ad&k=i[0];
 b(k=="uci")ah"id name Spike-64K\nid author Spike Team\noption name Hash type spin default 256 min 1 max 512\noption name Contempt type spin default 15 min -100 max 100\nuciok" aN
 u(k=="isready"){cw();ah"readyok" aN}
-u(k=="ucinewgame"){cX();c.bJ(ca);K={c.t};T=1;V=0;C.clear();E=0;}
+u(k=="ucinewgame"){tm_has_prev=0;tm_prev_red=0.85;cX();c.bJ(ca);K={c.t};T=1;V=0;C.clear();E=0;}
 u(k=="setoption"&&x>=5&&i[1]=="name"&&i[3]=="value"){
 ad aj=i[2];q(af&an:aj)an=tolower(G(an));O r=strtoll(i[4].c_str(),0,10);b(aj=="hash"&&r>0){j y=ab(r,1ll,512ll);b(y!=c5||!br){c5=y;br=0;ar<ai>().swap(av);bU=0;bp=0;}}u(aj=="contempt")cc=ab(r,-100ll,100ll);}u(k=="position"){C.clear();E=0;a e=1;n B=0,am=0;R m;ar<j>D;b(e<x&&i[e]=="startpos"){B=m.bJ(ca);++e;}u(e<x&&i[e]=="fen"){++e;ad J;aa(e<x&&i[e]!="moves"){b(!J.b3)J+=' ';J+=i[e++];}
 B=m.bJ(J);am=B&&(e>=x||i[e]!="moves");}b(B){D={m.t};b(am&&V){aK v;aF<0>(Y,v);w(aC,v.x){R y=Y;b(y.aJ(v.d[aC])&&y.cY(m)){y.ao=m.ao;m=y;D=Z;D.b2(m.t);a6}}}b(e<x&&i[e]=="moves"){++e;aa(e<x){l au=cg(m,i[e++]);b(!au||!m.aJ(au)){B=0;a6}D.b2(m.t);}}}T=B;b(B){c=m;K=std::move(D);}}u(k=="go"){b(!T){ah"bestmove 0000" aN a1}ce=bX::now();cw();bs=64;c3=~0ull;aH=aL=1ll<<60;ax=0;
@@ -413,5 +426,7 @@ O P=-1,I=-1,ay=0,aq=0,X=-1,ag=-1;n W=0,M=0,U=0,L=0;as.clear();a5 aE=[](z ad&aI)-
 u(h=="wtime")P=p();u(h=="btime")I=p();u(h=="winc")ay=p(0);
 u(h=="binc")aq=p(0);u(h=="movestogo")ag=p(0);
 u(h=="infinite")W=L=1;u(h=="ponder")M=L=1;
-}z O al=50;b(W||M){aH=aL=100;ax=1;}u(X>=0){aH=aL=a9(1ll,X-a7(al,X/4));ax=1;}u(P>=0||I>=0){O N=c.o?(I>=0?I:5000):(P>=0?P:5000),aD=c.o?aq:ay;O ak=a9(1ll,N-al);b(N<=80)aH=aL=a9(1ll,N/6);a8{O az=ab(ag>0?ag:30ll,2ll,40ll),S=ak/az+aD*3/4;O aB=N<1000?a9(5ll,ak/4):ak*50/100;aL=a9(5ll,a7(S*3,aB));aH=a9(4ll,a7(S,aL*60/100));}}u(!L){aH=aL=100;ax=1;}l F=cR(c,K);b(F){R Q=c;b(Q.aJ(F)){Y=Q;Z=K;Z.b2(Q.t);V=1;}}
+}z O al=50;b(W||M){aH=aL=100;ax=1;}u(X>=0){aH=aL=a9(1ll,X-a7(al,X/4));ax=1;}u(P>=0||I>=0){O N=c.o?(I>=0?I:5000):(P>=0?P:5000),aD=c.o?aq:ay;O ak=a9(1ll,N-al);b(N<=80)aH=aL=a9(1ll,N/6);a8{double tm_lim[2];tm_alloc(N,aD,ag,int(K.aV),tm_lim);aH=O(tm_lim[0]);aL=a7(O(tm_lim[1]),N<1000?a9(5ll,ak/4):ak/2);aH=a7(aH,aL);}}u(!L){aH=aL=100;ax=1;}l F=cR(c,K);b(!ax){tm_prev_sc=tm_last_sc;
+tm_prev_red=tm_last_red;tm_has_prev=1;}b(F){R Q=c;b(Q.aJ(F)){Y=Q;
+Z=K;Z.b2(Q.t);V=1;}}
 ad at=c6(F);b(W||M){C=at;E=M;}a8 ah"bestmove "<<at aN}u(!C.b3&&(k=="stop"||(k=="ponderhit"&&E))){ah"bestmove "<<C aN C.clear();E=0;}u(k=="kpk"){a f=0;a aG=cH(c,f);ah"kpk "<<aG<<" "<<f aN}u(k=="eval"){cq(c);cerr<<"static eval: "<<ct(c)<<" cp" aN}u(k=="quit")a6}s}

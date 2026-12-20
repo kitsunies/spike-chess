@@ -621,6 +621,16 @@ AI int kprobe(const Board&b,int&d){
  if(int(b.hm)+d+1>=100)RT 0;
  RT b.side==ps?2:3;
 }
+// Drawish endgame scale (/64): pawnless side ahead by at most a minor, or pure opposite-coloured bishops.
+inline int egs_scale(const Board&b,int v){
+ int w=v>0?b.side:!b.side,l=!w;
+ auto np=[&](int x){RT pcnt(b.bb[x][N]|b.bb[x][BI])*3+pcnt(b.bb[x][R])*5+pcnt(b.bb[x][Q])*9;};
+ int sw=np(w),sl=np(l);
+ if(!b.bb[w][P]&&sw-sl<=3-!!b.bb[w][Q])RT sw<=3?4:8;
+ constexpr u64 LT=0x55AA55AA55AA55AAull;
+ if(sw==3&&sl==3&&b.bb[w][BI]&&b.bb[l][BI]&&!(b.bb[w][BI]&LT)!=!(b.bb[l][BI]&LT))RT 24;
+ RT 64;
+}
 AI int raw_ev(const Board&b){
  int kd=0,kr=kprobe(b,kd);
  if(kr==1)RT 0;
@@ -628,6 +638,7 @@ AI int raw_ev(const Board&b){
  int s=neval(b),mat=pcnt(b.bb[0][N]|b.bb[1][N]|b.bb[0][BI]|b.bb[1][BI])*3+pcnt(b.bb[0][R]|b.bb[1][R])*5+pcnt(b.bb[0][Q]|b.bb[1][Q])*9;
  // Calibrate the raw network score before applying search corrections.
  s=s*(540+mat*3)/1024;
+ s=s*egs_scale(b,s)/64;
  RT b.hm>12?s*max(100,200-int(b.hm))/200:s;
 }
 AI u64 pkh(const Board&b){RT b.ph^ZP[0][K][b.ksq(0)]^ZP[1][K][b.ksq(1)];}
