@@ -1,9 +1,70 @@
 # Spike-64K decisions and open questions
 
-## Shipped
-- cpp/spike_submit.cpp: ft96 (kb1, H96) with the OLD output biases 352,309,415,250,214,172,133,185.
-  The old biases measured +17.8 Elo over ft96's own trained biases. Pack with
-  `--ob 352,309,415,250,214,172,133,185` to reproduce it.
+## Current file
+- `cpp/spike_submit.cpp` since 2026-12-22: 128/32 net with counts, 64,745 bytes of the 65,536 allowed. The integer weights
+  (`final4.npz`) are kept outside the repo; the tuned constants are in the template.
+  Rebuild: `python3 tools/pack_64k.py --npz final4.npz --out cpp/spike_submit.cpp --verify`.
+- Before that: ft96 (kb1, H96) with the OLD output biases 352,309,415,250,214,172,133,185, which measured +17.8 Elo over its own
+  trained biases. That build is in git history; the template still packs such nets with `--spkm` and `--ob`.
+
+## Strength of the current file (2026-12-22, 10+0.1)
+- Against the ft96 bot: +143.3 [+122.0, +165.7], 384 games on Colab Xeons.
+- Against Stockfish 19 at UCI_Elo 3190: 75.5%, +195 [+172, +220], 742 games, about 3385 on that scale. 3400 is not proven.
+  The first long-run net scored +198 [+171, +228] in 554 games, so the later training and tuning gained nothing this match
+  can resolve.
+- Count only games that end normally. Stockfish loses on time when a host stalls (its move overhead is 10 ms, ours 50 ms): 36 of
+  229 games on one host and 46 of 98 on another had to be thrown out. Read `[Termination]` in the PGN, not a filtered log.
+- The faster the CPU, the lower our score against limited Stockfish, so compare engines on the same hosts.
+
+## Net with counts and a hidden layer (2026-12-22)
+Shape: 768 inputs, a mirrored SCReLU feature layer, 48 counts per side (mobility, who attacks whom, king pressure, pawn terms),
+a small hidden layer fed by both, 8 output buckets. "96/16" is 96 feature units per side and 16 hidden units.
+All nets below saw 600M samples; loss is after quantization, bytes are the packed net.
+
+| net | loss | bytes, Codec 4f | bytes, net_walk |
+|---|---|---|---|
+| 96/16, all weights rounded at the end | 0.003203 | 35,093 | 32,270 |
+| 96/16, progressive freezing | 0.003099 | 34,348 | 31,476 |
+| 112/16 | 0.003090 | 35,780 | 32,632 |
+| 96/32 | 0.003063 | 36,268 | 33,076 |
+| 96/48 | 0.003056 | 36,272 | |
+| 112/32 | 0.003030 | 38,394 | 34,883 |
+| 128/32 | 0.003016 | | 31,430 |
+| 160/32 | 0.002985 | | 32,394 |
+
+What the games said (8,000 fixed nodes unless noted):
+- **Samples pay.** The same 128/32 net after 10B instead of 600M samples (loss 0.002807): +35.9 [+23.6, +48.3], no slowdown.
+- **Width hardly pays.** 128/32 against 96/16 at equal bytes: +6.2 [-6.9, +19.4], and -27.1 [-43.3, -11.1] at 3+0.03 on Kaggle.
+  96/32 against 96/16: +7.0 [-6.3, +20.3]. 128/32 against 96/32 at 3+0.03 on Kaggle: +0.3 [-14.5, +15.2]. Node rates against 96/16: 96/32 0.92 (0.87 on a Colab Xeon), 128/32 0.88 (0.85).
+  Compare shapes in timed games, not by loss.
+- The size penalty costs no strength beyond its loss: without it +2.4 [-8.3, +13.2] for 5 KB more.
+- Game-result weight 0.35 instead of 0.15: +4.9 [-5.7, +15.5] with a net 5.5 KB larger, so no gain per byte. 0.15 stays.
+
+How it is built:
+- Weights are frozen on their integer grids a few at a time, nearest first (`Snap`). That removed most of the
+  quantization loss.
+- The penalty is the estimated code length: 2 log2(1 + |residual|) bits per feature weight, 1.6 log2(1 + |w|) in the hidden
+  layer. `--kb` steers it to a target until freezing starts; the size then still drops a little.
+- Six adaptive context models mixed in the logistic domain replaced six static contexts: 8.8% smaller nets for 629 B of code.
+- The hidden layer uses `vpmaddubsw` through a run-time dispatched function. Time any change to `hid()` in the real engine:
+  a harmless looking rewrite of its last loop did not vectorize and cost 30% of the speed.
+- The linear part alone is far off (the hidden part averages 700 cp), so evaluations cannot stop early.
+
+Search, tested on top at 2+0.02:
+- In: quiet direct checks are exempt from pruning +11.5 [+1.8, +21.1], softer fail-high scores +3.5 [-5.9, +12.9].
+- Out, no gain: all evasions in quiescence -0.5 [-8.5, +7.6], null move only at cut nodes -1.5 [-11.3, +8.3], internal iterative
+  reduction only at PV and cut nodes +6.5 [-9.3, +22.3] (undecided), history split by attacked squares -4 [-17, +8] at 3+0.03.
+- Out, probably worse: no killer moves -12.2 [-24.6, +0.2], check extensions -8.9 [-22.1, +4.3].
+
+The shipped net came from three runs of `train/fast_train.py` on the data below, each continuing the one before:
+1. `--samples 1e10 --rate 8e-6 --kb 21.6`: loss 0.002807, 62,345 bytes in all.
+2. `--init 1.pt --lr 1e-3 --samples 4e9 --qat 0.4 --freeze 0.97 --rate 6e-6 --kb 21.3 --seed 2`: 0.002791.
+3. `--init 2.pt --lr 1e-3 --lr-end 1.5e-4 --samples 7.5e9 --qat 0.4 --freeze 0.97 --rate 6e-6 --kb 22.9 --seed 3`: 0.002783.
+
+Training data: the Stockfish binpack `farseerT76.binpack` in four parts (K = 0..3), 324M positions after filtering:
+`spkd_convert farseerT76.binpack fK.spkd --shard K/4 --filter <33 keep probabilities by piece count>` with
+0,0,0,0.0372,0.0474,0.1244,0.1640,0.1763,0.2155,0.2156,0.2625,0.2930,0.3390,0.3800,0.4333,0.4957,0.4827,0.5601,0.5139,0.6063,
+0.5084,0.6136,0.4569,0.6155,0.3789,0.6377,0.3020,0.7271,0.2244,0.8878,0.1671,1,0.0762.
 
 ## Compression results (2026-12-21, full 81.6M positions, Kaggle T4)
 Target: fit in 65,536 B with val <= 0.003774 (ft96). Nothing beat ft96.
@@ -28,14 +89,15 @@ Rate-penalized QAT, coarser steps and codec work all trade accuracy for bytes at
 - Every Kaggle run spends about 45 min converting data; cache train.spkd as a dataset before more runs.
 
 ## Open questions for the owner
-- How is the ladder's stockfish-3500 configured (full strength, node limit, or UCI_Elo)?
-- GPL-3 Stockfish search port, or an MIT reimplementation?
-- PR #4 is open: merge, then promote development to main?
+- How is the ladder's stockfish-3500 configured (full strength, node limit, or UCI_Elo)? Without this "past 3400" has no fixed meaning.
 
-## Untried ideas, ranked
-1. Rate-penalized QAT on ft96 itself (kb1) to free bytes, then spend them on H112.
-2. SPSA tuning of the 8 output biases (code constants, zero payload cost).
-3. Larger training set (more of the 2.04B positions) at fixed size.
+## Ideas left, with honest expectations
+1. SPSA at the real time control (10+0.1) with the final net, unattended for a night: perhaps +5 to +15. All tuning so far ran at
+   2+0.02 and 3+0.03. The second and third pass gave +5.9 [-2.3, +14.1] and +10.9 [-11.4, +33.2].
+2. Net polishing: repeatedly free part of the frozen weights and freeze them again. Rounding still costs 0.00004 of loss, up to
+   +7 Elo. More samples at this size: a few Elo.
+3. Speed: every 1% is about 1 Elo; evaluation is a third of the time, no single hot spot is left.
+4. A stronger teacher or other data was not tried in this round.
 
 ## Fixed decoder and codebook experiment (2026-12-21)
 - `tools/pack_64k.py --fixed-decoder` specializes the loader to kb1, H64, screlu, and the existing six-stream Codec 4f layout. It saves 10 B on the H64 test net and matches the generic decoder on all 19 static-eval FENs.

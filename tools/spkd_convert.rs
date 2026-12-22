@@ -16,8 +16,18 @@ const RECORD: usize = 72;
 const BATCH: usize = 8192;
 
 fn usage() -> ! {
-    eprintln!("usage: spkd_convert <input.binpack> <output.spkd> [--max N] [--dump-first N] [--keep-all] [--skip N]; output - streams to stdout");
+    eprintln!("usage: spkd_convert <input.binpack> <output.spkd> [--max N] [--dump-first N] [--keep-all] [--skip N] [--shard K/N] [--filter 33 keep probabilities]; output - streams to stdout");
     std::process::exit(2);
+}
+
+// Stockfish win_rate_model: probability of the recorded White-POV result given White-POV cp.
+fn result_prob(cp: f64, outcome: u8, ply: f64) -> f64 {
+    let m = ply.min(240.0) / 64.0;
+    let a = ((-3.68389304 * m + 30.07065921) * m - 60.52878723) * m + 149.53378557;
+    let b = (((-2.0181857 * m + 15.85685038) * m - 29.83452023) * m + 47.59078827) * 1.5;
+    let x = cp.clamp(-2000.0, 2000.0);
+    let (w, l) = (1.0 / (1.0 + ((a - x) / b).exp()), 1.0 / (1.0 + ((a + x) / b).exp()));
+    match outcome { 2 => w, 0 => l, _ => 1.0 - w - l }
 }
 
 fn main() -> io::Result<()> {
@@ -30,11 +40,17 @@ fn main() -> io::Result<()> {
     let mut keep_all = false;
     let mut skip: u64 = 0;
     let mut skipped: u64 = 0;
+    let mut shard: (u64, u64) = (0, 1);
+    let mut pc_keep: Vec<f64> = Vec::new();
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
             "--max" => { i += 1; if i >= args.len() { usage(); } max = args[i].parse().unwrap_or_else(|_| usage()); }
             "--keep-all" => keep_all = true,
+            // K/N: only read every N-th chunk, so N processes split one file.
+            "--shard" => { i += 1; let v: Vec<u64> = args[i].split('/').map(|x| x.parse().unwrap_or_else(|_| usage())).collect(); shard = (v[0], v[1]); }
+            // 33 keep probabilities by piece count; also enables the filters of train/filter_spkd.py.
+            "--filter" => { i += 1; pc_keep = args[i].split(',').map(|x| x.parse().unwrap_or_else(|_| usage())).collect(); if pc_keep.len() != 33 { usage(); } }
             "--skip" => { i += 1; if i >= args.len() { usage(); } skip = args[i].parse().unwrap_or_else(|_| usage()); }
             "--dump-first" => { i += 1; if i >= args.len() { usage(); } dump_first = args[i].parse().unwrap_or_else(|_| usage()); }
             _ => usage(),
@@ -55,7 +71,8 @@ fn main() -> io::Result<()> {
         w.write_all(&[0u8; 16])?; // placeholder header, patched at end
         Box::new(w)
     };
-    let mut rng: u64 = 0x9E3779B97F4A7C15;
+    let mut rng: u64 = 0x9E3779B97F4A7C15 ^ (shard.0 + 1).wrapping_mul(0xD1B54A32D192ED03);
+    let mut chunk_no: u64 = 0;
 
     let start = Instant::now();
     let mut count: u64 = 0;
@@ -92,6 +109,8 @@ fn main() -> io::Result<()> {
             truncated = true;
             break;
         }
+        chunk_no += 1;
+        if (chunk_no - 1) % shard.1 != shard.0 { reader.seek_relative(chunk_size as i64)?; pos += chunk_size; continue; }
         chunk.resize(chunk_size as usize, 0);
         reader.read_exact(&mut chunk)?;
         pos += chunk_size;
@@ -142,6 +161,16 @@ fn main() -> io::Result<()> {
             let score_stm = (entry.score as i32 * 100 + if entry.score >= 0 { 104 } else { -104 }) / 208;
             let cp_white_raw = if stm == Color::White { score_stm } else { -score_stm };
             let cp_white = cp_white_raw.clamp(-1500, 1500) as i16;
+
+            if !pc_keep.is_empty() {
+                let mut u = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng >> 11) as f64 / (1u64 << 53) as f64 };
+                let (ply, x) = (entry.ply as f64, cp_white as f64);
+                let accept = pc_keep[n.min(32)]
+                    * ((ply - 18.0) / 14.0).clamp(0.0, 1.0)            // early plies
+                    * if x.abs() >= 1000.0 { 0.3 } else { 1.0 }        // decided positions
+                    * result_prob(x, rec[68], ply.min(255.0));         // result contradicts the eval
+                if u() >= accept { skipped += 1; continue; }
+            }
 
             if count < dump_first {
                 let fen = p.fen().unwrap_or_else(|_| String::from("<fen-error>"));
