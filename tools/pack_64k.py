@@ -3,12 +3,12 @@
 
 Reads cpp/spike_64k.cpp, strips unused fallback/arch/king-bucket branches, applies
 lexer-exact frequency-optimal identifier/macro minification and bounded safe line
-joining (<=400 B/line), encodes a .spkm Micro-NNUE using Codec 4f (2D-Pred(avg+round)
-with unreachable pawn/king square skipping + 6 causal edge/activity-context rANS
-streams + fb/ow bucket-delta stream + zero-run freq tables + RUNA/RUNB + Direct
-Base94), verifies exact byte limit <= 64,000B, compiles cleanly with both `g++`
-and `clang++` (`-std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror`), and runs full
-strict-UCI/low-clock + 19-FEN bit-exact 0cp NNUE parity checks.
+joining (<=400 B/line), and embeds a net as Base125 text: --npz nets of
+train/fast_train.py through net_walk() (adaptive context mixing), older --spkm nets
+through Codec 4f (2D prediction, six static rANS contexts). Enforces the byte cap;
+--verify also compiles with `g++` and `clang++` (`-std=c++20 -O2 -Wall -Wextra
+-Wpedantic -Werror`) and runs strict-UCI/low-clock checks, plus 19-FEN bit-exact
+parity for .spkm nets. train/test_parity.py checks the parity of .npz nets.
 """
 
 from __future__ import annotations
@@ -126,6 +126,17 @@ def load_spkm(path: str) -> dict[str, object]:
         "ft_syms": ft,   # shape (kb, 768*H), exact int32 before *sft
         "fb_syms": fb,   # shape (H,), exact int32 before *sft
         "ow_syms": ow,   # shape (8*oi,), exact int32 before *sout
+    }
+
+
+def load_npz(path: str) -> dict[str, object]:
+    """Integer weights written by train/fast_train.py --npz."""
+    z = np.load(path)
+    H = z["ft"].shape[1]
+    return {
+        "pw": False, "kb": 1, "H": H, "qa": 32, "qb": 64, "sft": 1, "sout": 1, "sc": 400,
+        "ft_syms": z["ft"].reshape(1, -1), "fb_syms": z["fb"], "ow_syms": z["ow"].reshape(-1), "ob": z["ob"].tolist(),
+        "extra": {k: z[k] for k in ("do", "l1", "d1", "lb", "v")},
     }
 
 
@@ -264,6 +275,156 @@ def _pick_raw_delim(wrapped_payload: str) -> str:
     raise RuntimeError("Could not find unused raw-string delimiter")
 
 
+def net_walk(m: dict[str, object], digits: list[int] | None = None) -> tuple[list[int], dict[str, np.ndarray]]:
+    """Code a net with a hidden layer, or decode it again when digits are given. Mirrors nload() in cpp/spike_64k.cpp.
+
+    Every weight becomes a few binary decisions. Six adaptive context models predict each one, a mixer combines them in the
+    logistic domain, and a single rANS state codes it. Encoding records the decisions and feeds the coder in reverse."""
+    from math import isqrt
+
+    H, ex = int(m["H"]), m["extra"]  # type: ignore[call-overload]
+    M, ND2 = len(ex["lb"]), ex["do"].shape[1] // 2  # type: ignore[index]
+    NI, K = 2 * H + 2 * ND2, 8 + M
+    NZ, enc = NI + M, digits is None
+    if enc:
+        ft = np.asarray(m["ft_syms"]).reshape(768, H).tolist()
+        fb, ob, lb = (np.asarray(v).tolist() for v in (m["fb_syms"], m["ob"], ex["lb"]))  # type: ignore[index]
+        nw = np.concatenate([np.asarray(m["ow_syms"]).reshape(8, 2 * H), ex["do"], ex["v"]], 1)  # type: ignore[index]
+        nw[1:] -= nw[:-1].copy()
+        nw, nm = nw.T.tolist(), np.concatenate([ex["l1"], ex["d1"]], 1).T.tolist()  # type: ignore[index]
+        x = 0
+    else:
+        src = iter(digits)
+        x = 0
+        for _ in range(6):
+            x = x * BASE + next(src)
+    out: dict[str, list] = {"ft": [[0] * H for _ in range(768)], "fb": [], "ob": [], "nw": [], "nm": [], "lb": []}
+    P, N, W = ([[0] * (1 << 20) for _ in range(6)] for _ in range(2)), None, [[11000] * 6 for _ in range(1500)]
+    P, N = P
+    sg, lo, y, j = [0] * 4096, [], 1 << 29, 0
+    for i in range(2048):
+        sg[2048 + i] = min(y >> 14, 65504)
+        sg[2048 - i] = 65536 - sg[2048 + i]
+        y += y * ((1 << 30) - y) >> 38
+    for i in range(1, 4096):
+        while j < 4096 and (j <= sg[i] >> 4 or i > 4094):
+            lo.append(i - 2048)
+            j += 1
+    c, log = [0] * 6, []
+
+    def bit(n: int, b: bool) -> int:
+        nonlocal x
+        w, base = W[n], n << 9
+        ks = [base | v for v in c]
+        s = [lo[(p[k] >> 10) + 2048] for p, k in zip(P, ks)]
+        a = sum(u * v for u, v in zip(w, s)) >> 16
+        q = sg[max(-2047, min(2047, a)) + 2048]
+        if enc:
+            log.append((b, q))
+        else:
+            r = x & 65535
+            b = r < q
+            x = (x >> 16) * (q if b else 65536 - q) + (r if b else r - q)
+            while not x >> 32:
+                x = x * BASE + next(src)
+        e = (b << 16) - q
+        for i in range(6):
+            p, k = P[i], ks[i]
+            w[i] += s[i] * e >> 14
+            d, v = ((b << 22) - (1 << 21) - p[k]) * 2, 2 * N[i][k] + 3
+            p[k] += d // v if d >= 0 else -(-d // v)
+            N[i][k] += 1
+        return b
+
+    def val(n: int, v: int) -> int:
+        n *= 300
+        if not bit(n, v != 0):
+            return 0
+        s, u, a, k = bit(n + 1, v > 0), abs(v), 1, 0
+        while bit(n + 2 + k, u >> k + 1 != 0):
+            k += 1
+        for i in range(k - 1, -1, -1):
+            a += a + bit(n + 16 + min(a, 31) + 32 * min(k, 7), u >> i & 1 != 0)
+        return a if s else -a
+
+    def cl(v: int, lim: int) -> int:
+        return max(-lim, min(lim, v)) + lim
+
+    out["fb"] = [val(4, fb[i] if enc else 0) for i in range(H)]
+    out["ob"] = [val(4, ob[i] if enc else 0) for i in range(8)]
+    C, zero = [60] * H, [0] * H
+    E: list[list[int]] = [zero] * 1168  # residuals, 400 empty rows first
+    for i in range(768):
+        k, r, f = i // 64, i // 8 % 8, i % 8
+        if (k == 5 and f > 3) if k % 6 else r % 7 == 0:
+            assert not enc or not any(ft[i]), "weight on a square that is never used"
+            continue
+        g, R, G = r == (not k % 6), 60, out["ft"]
+        b = (not f) + 2 * g
+        e1, e2, e7, e8, e9, e16, e64, e128, e384 = (E[i + 400 - o] for o in (1, 2, 7, 8, 9, 16, 64, 128, 384))
+        wl, wu, wd, cur, row = G[i - 1] if f else zero, zero if g else G[i - 8], zero if b else G[i - 9], G[i], [0] * H
+        E[i + 400] = row
+        for h in range(H):
+            la, u = wl[h], wu[h]
+            p = la + u if b else la + u + 1 >> 1
+            c[0] = cl(e1[h], 2) * 5 + cl(e8[h], 2) + 25 * b
+            c[1] = 0 if b else cl(la + u - 2 * wd[h], 40)
+            c[2] = isqrt(C[h] * 2) * 4 + b
+            c[3] = cl(e64[h], 3) * 7 + cl(e384[h], 3)
+            c[4] = isqrt(((abs(e1[h]) + abs(e8[h])) * 3 + (abs(e2[h]) + abs(e7[h]) + abs(e9[h]) + abs(e16[h])) * 2
+                          + (abs(e64[h]) + abs(e384[h])) * 4) * 4 + (C[h] + R) * 2)
+            c[5] = cl(p, 30) + 64 * cl(e128[h], 1)
+            v = row[h] = val(0, ft[i][h] - p if enc else 0)
+            cur[h] = p + v
+            C[h] += min(abs(v), 40) * 16 - C[h] >> 3
+            R += min(abs(v), 40) * 16 - R >> 3
+    C, X = [60] * K, []
+    for i in range(NZ + 1):
+        t, o, R = (i >= 2 * H) + (i >= NI), i // H * H if i < 2 * H else (i - 2 * H) // ND2 * ND2 if i < NI else 0, 60
+        row = [0] * K
+        X.append(row)
+        for j in range(K) if i < NI else range(8) if i < NZ else range(8, K):
+            z, g = X[i - o][j] if o else 0, j > 7
+            c[0] = isqrt(C[j] * 2) * 4 + t
+            c[1] = isqrt(R * 2) * 4 + t
+            c[2] = cl(z, 60) + 128 * (o > 0)
+            c[3] = min(isqrt(C[j] * R // 160), 127) * 4 + t
+            c[4] = isqrt(abs(z) * 16 + R) * 4 + (o > 0)
+            c[5] = j if g else cl(row[j - 1] if j else 0, 30) + (100 if j else 164)
+            v = row[j] = val((i == NZ) * 2 + 1 + g, (lb[j - 8] if i == NZ else nm[i][j - 8] if g else nw[i][j]) if enc else 0)
+            C[j] += min(abs(v), 100) * 16 - C[j] >> 3
+            R += min(abs(v), 100) * 16 - R >> 3
+    out["nw"], out["nm"], out["lb"] = [q[:8] for q in X[:NZ]], [q[8:] for q in X[:NI]], X[NZ][8:]
+    if not enc:
+        return [], {k: np.array(v) for k, v in out.items()}
+    x, digits = 1 << 32, []
+    for b, q in reversed(log):
+        fr = q if b else 65536 - q
+        while x >= (BASE << 16) * fr:
+            digits.append(x % BASE)
+            x //= BASE
+        x = (x // fr << 16) + x % fr + (0 if b else q)
+    for _ in range(6):
+        digits.append(x % BASE)
+        x //= BASE
+    assert not x
+    return digits[::-1], {k: np.array(v) for k, v in out.items()}
+
+
+def encode_net(m: dict[str, object]) -> str:
+    """Payload for a net with a hidden layer, checked by decoding it again."""
+    ex = m["extra"]
+    # The engine sums 16 inputs in 16-bit lanes: activations reach 128, counts stay far below that.
+    groups = ex["l1"].T.reshape(-1, 16, len(ex["lb"]))  # type: ignore[index]
+    assert max(np.clip(groups, 0, None).sum(1).max(), -np.clip(groups, None, 0).sum(1).min()) * 128 < 32768, "hidden layer can overflow"
+    digits, sent = net_walk(m)
+    _, got = net_walk(m, digits)
+    assert all(np.array_equal(sent[k], got[k]) for k in sent), "net round-trip mismatch"
+    payload = "".join(chr(_b125_byte(d)) for d in digits)
+    assert not re.search(r"\\[ \t\v\f]+\n", payload), "payload has backslash-whitespace-newline"  # see encode_spkm_codec4f
+    return payload
+
+
 def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
     """Encode loaded SPKM model into Codec 4f Direct Base94 string and self-verify bit-exact."""
     pw = bool(m["pw"])
@@ -337,7 +498,9 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
         ow_diff[b] = ow2[b] - ow2[b - 1]
 
     parts = [_encode_rans_b94(seq[k]) for k in range(6)]
-    parts.append(_encode_rans_b94(np.concatenate([fb_orig, ow_diff.reshape(-1)])))
+    # Feature biases, then bucket-delta output weights.
+    tails = [np.concatenate([fb_orig, ow_diff.reshape(-1)])]
+    parts += [_encode_rans_b94(t) for t in tails]
     payload = "".join(parts)
     assert all(1 <= ord(c) <= 127 and ord(c) != 13 for c in payload), "Payload contains non-Base125 char"
     # g++ folds backslash + horizontal whitespace + newline even inside raw strings, which would
@@ -463,14 +626,10 @@ def encode_spkm_codec4f(m: dict[str, object], wrap_col: int = 400) -> str:
                         ft_rec[bk, (pc * 64 + r * 8 + f) * H + h] = g[r][f]
     for bk in range(1, kb):
         ft_rec[bk] += ft_rec[0]
-    init_s(0)
-    fb_rec = np.array([dec(0) for _ in range(H)], dtype=np.int32)
-    ow_rec = np.array([dec(0) for _ in range(len(ow_orig))], dtype=np.int32)
-    for i in range(oi, 8 * oi):
-        ow_rec[i] += ow_rec[i - oi]
     assert np.array_equal(ft_rec, ft_orig), "4f FT round-trip mismatch!"
-    assert np.array_equal(fb_rec, fb_orig), "4f FB round-trip mismatch!"
-    assert np.array_equal(ow_rec, ow_orig), "4f OW round-trip mismatch!"
+    for t in tails:
+        init_s(0)
+        assert [dec(0) for _ in t] == t.tolist(), "4f tail round-trip mismatch!"
     return payload
 
 
@@ -760,6 +919,7 @@ def join_code_lines(code: str, max_line: int = 400, guard_tokens: set[str] | Non
 # Reserved C++20 keywords, stdlib symbols, builtins, and protected names that must
 # NEVER be globally renamed as user identifiers.
 _RESERVED_IDENTS: frozenset[str] = frozenset({
+    "__builtin_bswap64", "vector_size",
     # C++ keywords
     "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
     "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
@@ -782,7 +942,7 @@ _RESERVED_IDENTS: frozenset[str] = frozenset({
     "ios", "cin", "cout", "cerr", "endl", "sync_with_stdio", "tie",
     "chrono", "steady_clock", "time_point", "duration_cast", "milliseconds",
     "now", "count", "getline", "move", "find", "min", "max", "clamp", "abs",
-    "log", "lround", "countr_zero", "popcount", "rotr",
+    "log", "lround", "sqrt", "target", "__builtin_ia32_pmaddubsw256", "countr_zero", "popcount", "rotr",
     "memcpy", "memset", "memcmp", "strchr", "strtoll", "strlen", "tolower",
     "size", "empty", "clear", "begin", "end", "first", "second", "swap",
     "assign", "push_back", "c_str",
@@ -1190,7 +1350,7 @@ def minify_cpp(code: str, extra_consts: dict[str, str] | None = None, kb_mode: s
     for key, cnt in active_idioms.items():
         items.append(("IDIOM", key, cnt + 1, 5))
 
-    for uid in global_user:
+    for uid in sorted(global_user):  # ties in weight must not depend on the hash seed
         items.append(("USER", uid, tok_counts[uid], len(uid)))
 
     # Only forbid reserved 1-2 char tokens that remain unrenamed in output (`if`, `do`, `or`, `ND`)
@@ -1613,7 +1773,9 @@ def verify_binary(bin_path: str, spkm_model: dict[str, object] | None = None) ->
 
     send("quit")
     p.wait(timeout=3)
-    if spkm_model is not None:
+    if spkm_model is not None and spkm_model.get("extra"):
+        print("  [SKIP] evaluation parity of this net type needs positions: python3 train/test_parity.py ENGINE net.npz positions.spkd")
+    elif spkm_model is not None:
         verify_spkm_parity(bin_path, spkm_model)
 
 
@@ -1621,6 +1783,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Pack Spike-64K single-file <=64KB C++20 submission")
     ap.add_argument("--src", default="cpp/spike_64k.cpp")
     ap.add_argument("--spkm", default="", help="Micro-NNUE .spkm weight file (encoded with Codec 4f Direct Base94 rANS)")
+    ap.add_argument("--npz", default="", help="Integer weights from train/fast_train.py --npz (dense features / MLP head)")
     ap.add_argument("--b91", default="", help="Optional weights file (.spkm auto-detected, or pre-encoded Base94 string)")
     ap.add_argument("--arch", choices=["auto", "screlu", "pairwise", "both"], default="auto")
     ap.add_argument("--kb", choices=["auto", "1", "multi"], default="auto")
@@ -1638,17 +1801,18 @@ def main() -> int:
     args = ap.parse_args()
 
     src = open(args.src, "r", encoding="utf-8").read()
-    weights_path = args.spkm or args.b91
+    src = re.sub(r"/\*@.*?\*/", "", src)  # drop /*@name lo hi*/ tuning annotations
+    weights_path = args.npz or args.spkm or args.b91
     spkm_model: dict[str, object] | None = None
     payload = ""
     wcol = max(40, args.wrap_nd)
     if weights_path:
-        if weights_path.endswith(".spkm") or args.spkm:
-            spkm_model = load_spkm(weights_path)
+        if weights_path.endswith(".spkm") or args.spkm or args.npz:
+            spkm_model = load_npz(weights_path) if args.npz else load_spkm(weights_path)
             if args.codebook:
                 spkm_model, codebook = apply_scalar_codebook(spkm_model, args.codebook)
                 print(f"USING SCALAR CODEBOOK k={len(codebook)} values={codebook.tolist()}")
-            payload = encode_spkm_codec4f(spkm_model, wrap_col=wcol)
+            payload = encode_net(spkm_model) if spkm_model.get("extra") else encode_spkm_codec4f(spkm_model, wrap_col=wcol)
         else:
             payload = open(weights_path, "r", encoding="utf-8").read().strip()
 
@@ -1692,7 +1856,8 @@ def main() -> int:
         net_const = (
             f"constexpr int NKB={kb_c},NH={h_c},NQA={qa_c},NQB={qb_c},"
             f"NSC={sc_c},NSA={nsa_c},NSAB={nsab_c},NPW={pw_c},NSFT={sft_c},NSOUT={nsout_c};\n"
-            f"constexpr int nob[8]={{{ob_init}}};\n"
+            + (f"constexpr int NMH={len(spkm_model['extra']['lb'])};\nint nob[8];\n" if "l1" in spkm_model.get("extra", {})
+               else f"constexpr int nob[8]={{{ob_init}}};\n")
         )
         src = re.sub(
             r"//\s*@NET_CONST_START.*?//\s*@NET_CONST_END\r?\n?",
@@ -1710,6 +1875,13 @@ def main() -> int:
         src = src.replace("if(!non)RT;\n", "")
         src = src.replace("if(non&&nsp>0)--nsp;", "if(nsp>0)--nsp;")
         src = src.replace("RT non=1;", "RT 1;")
+    ex_keys = spkm_model.get("extra", {}) if spkm_model is not None else {}
+    src = re.sub(r"(// @(?:PLAIN|MLP)_START\n)#ifn?def PLAIN\n", r"\1", src)  # these only serve the bare template
+    src = re.sub(r"#endif\n(// @(?:PLAIN|MLP)_END)", r"\1", src)
+    if "l1" not in ex_keys:
+        src = strip_block(src, "MLP")
+    else:
+        src = strip_block(src, "PLAIN")
     if kb_mode == "1":
         src = strip_block(src, "KB_MULTI")
     if arch == "screlu":
@@ -1790,8 +1962,9 @@ def main() -> int:
                 )
                 print("  [PASS] clang++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror clean!")
             # Also verify plain exact tournament command `g++ -std=c++20 -O2` compiles cleanly!
-            subprocess.run(["g++", "-std=c++20", "-O2", args.out, "-o", bin_path], check=True)
-            print("[PASS] Exact tournament compile `g++ -std=c++20 -O2` succeeded cleanly!")
+            for std in (["-std=c++20"], []):  # without a flag g++ defaults to C++17
+                subprocess.run(["g++", *std, "-O2", args.out, "-o", bin_path], check=True)
+            print("[PASS] Tournament compiles `g++ -std=c++20 -O2` and `g++ -O2` succeeded cleanly!")
         finally:
             if os.path.exists(bin_path):
                 os.remove(bin_path)

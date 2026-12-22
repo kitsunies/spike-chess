@@ -9,7 +9,7 @@ int quiet_score(const char* fen, const char* move) {
     assert(b.fen(fen));
     MPick picker(b, 0, 0, 0);
     int score;
-    while (u16 m = picker.next(score, false, false, -100000))
+    while (u16 m = picker.next(score, false))
         if (muci(m) == move) return score;
     assert(false && "missing move");
     return 0;
