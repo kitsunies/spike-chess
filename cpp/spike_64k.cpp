@@ -1,24 +1,20 @@
 // Spike-64K: 100% From-Scratch Single-File C++20 Chess Engine + Self-Play Micro-NNUE
-#if defined(__GNUC__)&&!defined(__clang__)
 #pragma GCC optimize("O3")
-#endif
+#include<algorithm>
 #include<chrono>
 #include<cmath>
 #include<cstdint>
 #include<cstring>
 #include<iostream>
-#if defined(__x86_64__)&&defined(__GNUC__)&&!defined(__clang__)&&defined(__GLIBC__)&&(__GNUC__>=11)
+#include<sstream>
+#include<vector>
+#if __x86_64__&&__GLIBC__&&__GNUC__>10
 #define TC __attribute__((target_clones("default","arch=x86-64-v3")))
 #else
 #define TC
 #endif
-#if defined(__GNUC__)||defined(__clang__)
 #define AI __attribute__((always_inline)) inline
 #define RS __restrict__
-#else
-#define AI inline
-#define RS
-#endif
 using namespace std;
 using u8=uint8_t;using u16=uint16_t;using u32=unsigned;using u64=uint64_t;
 using i16=short;using i64=long long;
@@ -63,7 +59,7 @@ string muci(u16 m){
 
 u64 KA[64],NA[64],PA[2][64],DM[64],AM[64],BM[64],RM[64],FA[8][64],ZP[2][6][64],ZC[16],ZE[8],ZS;
 u8 FRA[8][64],CM[64];
-int LMR[64][64];
+int LG[256];
 
 void init(){
  memset(CM,15,64);CM[0]=13;CM[4]=12;CM[7]=14;CM[56]=7;CM[60]=3;CM[63]=11;
@@ -96,7 +92,7 @@ void init(){
   F(s2,64){int r2=s2>>3,f2=s2&7;if(r2-f2==r-f)DM[sq]|=B1(s2);if(r2+f2==r+f)AM[sq]|=B1(s2);}
   BM[sq]=DM[sq]|AM[sq];RM[sq]=(255ull<<(r*8))|(F1<<f);
  }
- for(int d=1;d<64;++d)for(int m=1;m<64;++m)LMR[d][m]=lround(0.75+log(d)*log(m)/2.25);
+ for(int i=1;i<256;++i)LG[i]=lround(log(i)*1024);
 }
 
 AI u64 ratt(int sq,u64 occ){
@@ -110,13 +106,31 @@ AI u64 batt(int sq,u64 occ){
  RT(DM[sq]&(u64(FRA[f][d])*F1))|(AM[sq]&(u64(FRA[f][a])*F1));
 }
 
+// Compiles as it is, without a net. PLAIN selects the older net type (tools/pack_64k.py --spkm) instead of the one with a hidden layer.
 // @NET_CONST_START
 constexpr int NKB=1,NH=64,NQA=128,NQB=64,NSC=400,NSA=7,NSAB=13,NPW=0,NSFT=1,NSOUT=1;
 int nob[8]{};
+constexpr int NMH=16;
 // @NET_CONST_END
 constexpr int NOI=NPW?NH:2*NH;
 bool non=0;
-alignas(32)i16 nfw[NKB*768*NH],nfb[NH],now_[8*NOI];
+alignas(32)i16 nfw[NKB*768*NH],nfb[NH];
+// @PLAIN_START
+#ifdef PLAIN
+alignas(32)i16 now_[8*NOI];
+#endif
+// @PLAIN_END
+// @MLP_START
+#ifndef PLAIN
+// Hidden layer inputs: 2*NH activations, NDF counts. Output layer inputs: the same, then the NMH hidden units.
+constexpr int NDF=96,NI=2*NH+NDF,NZ=NI+NMH;
+typedef i16 VH __attribute__((vector_size(32)));
+typedef char VB __attribute__((vector_size(32)));
+alignas(32)i16 nw[8*NZ];int nlb[NMH];
+alignas(32)signed char nm[NI*NMH];
+AI int nmi(int i,int j){RT(i/2*NMH+(j&~15))*2+j%16*2+i%2;}
+#endif
+// @MLP_END
 AI int kbuk(int k,int s){
 // @KB_MULTI_START
  if(NKB>1){
@@ -131,6 +145,83 @@ AI int kbuk(int k,int s){
 AI int nfi(int s,int k,int c,int p,int sq){
  RT kbuk(k,s)*768+(c!=s)*384+p*64+((s?sq^56:sq)^((k&7)>=4?7:0));
 }
+// @MLP_START
+#ifndef PLAIN
+// The net is a sequence of adaptive binary decisions: six models mixed as logits drive one rANS state over Base125 digits.
+// Integers only, so every compiler decodes the same bits. The encoder is net_walk() in tools/pack_64k.py.
+int cP[6][1<<20],cN[6][1<<20],cW[1500][6],sg[4096],lo[4096],cE[1200*NH],cX[(NZ+1)*(8+NMH)];
+bool nload(){
+// @FB_CALL_START
+ if(!*ND)RT 0;
+// @FB_CALL_END
+ int c[6]{},C[256];u64 x=0;i64 y=1<<29;const char*D=ND;
+ auto nx=[&]{while(*D==13)++D;x=x*125+*D-1-(*D>13);++D;};
+ F(i,6)nx();
+ F(i,2048){sg[2048+i]=min<i64>(y>>14,65504);sg[2048-i]=65536-sg[2048+i];y+=y*((1<<30)-y)>>38;}
+ for(int i=1,j=0;i<4096;++i)while(j<4096&&(j<=sg[i]>>4||i>4094))lo[j++]=i-2048;
+ auto bit=[&](int n){
+  int s[6],b,q,r=x&65535;i64 a=0;
+  F(i,6)a+=i64(cW[n][i]+11000)*(s[i]=lo[(cP[i][n<<9|c[i]]>>10)+2048]);
+  q=sg[CL(int(a>>16),-2047,2047)+2048];b=r<q;
+  x=(x>>16)*(b?q:65536-q)+(b?r:r-q);
+  while(!(x>>32))nx();
+  F(i,6){int k=n<<9|c[i],&t=cP[i][k];cW[n][i]+=s[i]*((b<<16)-q)>>14;t+=((b<<22)-(1<<21)-t)*2/(2*cN[i][k]+++3);}
+  RT b;
+ };
+ auto val=[&](int n){
+  n*=300;if(!bit(n))RT 0;
+  int s=bit(n+1),a=1,k=0;
+  while(bit(n+2+k))++k;
+  F(i,k)a+=a+bit(n+16+min(a,31)+32*min(k,7));
+  RT s?a:-a;
+ };
+ auto cl=[](int v,int l){RT CL(v,-l,l)+l;};
+ auto sq=[](int v){RT int(sqrt(v));};
+ auto av=[](int&m,int v,int l){m+=(min(abs(v),l)*16-m)>>3;};
+ for(auto&v:nfb)v=val(4);
+ for(int&v:nob)v=val(4);
+ for(int&v:C)v=60;
+ F(i,768){
+  int k=i/64,r=i/8%8,f=i%8,g=r==!(k%6),b=!f+2*g,ro=60;
+  if(k%6?k==5&&f>3:r%7==0)continue;
+  F(h,NH){
+   i16*w=nfw+i*NH+h;int*e=cE+(i+400)*NH+h;
+   auto E=[&](int o){RT e[-o*NH];};
+   auto A=[&](int o){RT abs(E(o));};
+   int l=f?w[-NH]:0,u=g?0:w[-8*NH],p=b?l+u:(l+u+1)>>1;
+   c[0]=cl(E(1),2)*5+cl(E(8),2)+25*b;
+   c[1]=b?0:cl(l+u-2*w[-9*NH],40);
+   c[2]=sq(C[h]*2)*4+b;
+   c[3]=cl(E(64),3)*7+cl(E(384),3);
+   c[4]=sq(((A(1)+A(8))*3+(A(2)+A(7)+A(9)+A(16))*2+(A(64)+A(384))*4)*4+(C[h]+ro)*2);
+   c[5]=cl(p,30)+64*cl(E(128),1);
+   *w=p+(*e=val(0));av(C[h],*e,40);av(ro,*e,40);
+  }
+ }
+ // One row per input: its weights to the 8 output buckets (as differences), then to the hidden units. Last row: hidden biases.
+ for(int&v:C)v=60;
+ F(i,NZ+1){
+  int t=(i>=2*NH)+(i>=NI),o=i<2*NH?i/NH*NH:i<NI?(i-2*NH)/(NDF/2)*(NDF/2):0,ro=60;
+  F(j,8+NMH)if(j<8?i<NZ:i<NI||i==NZ){
+   int*X=cX+i*(8+NMH)+j,z=o?X[-o*(8+NMH)]:0,g=j>7;
+   c[0]=sq(C[j]*2)*4+t;
+   c[1]=sq(ro*2)*4+t;
+   c[2]=cl(z,60)+128*!!o;
+   c[3]=min(sq(C[j]*ro/160),127)*4+t;
+   c[4]=sq(abs(z)*16+ro)*4+!!o;
+   c[5]=g?j:cl(j?X[-1]:0,30)+(j?100:164);
+   *X=val((i==NZ)*2+1+g);av(C[j],*X,100);av(ro,*X,100);
+   if(!g)nw[j*NZ+i]=*X+(j?nw[(j-1)*NZ+i]:0);
+   EI(i<NI)nm[nmi(i,j-8)]=*X;
+   else nlb[j-8]=*X*8;
+  }
+ }
+ RT non=1;
+}
+#endif
+// @MLP_END
+// @PLAIN_START
+#ifdef PLAIN
 bool nload(){
  vector<u8>D;for(const char*q=ND;*q;++q){u8 c=u8(*q);if(c&&c!=13)D.push_back(c<13?c-1:c-2);}
  u32 p=0,len=u32(D.size());if(len<20)RT 0;
@@ -183,6 +274,8 @@ bool nload(){
  for(int i=NOI;i<8*NOI;++i)now_[i]+=now_[i-NOI];
  RT non=1;
 }
+#endif
+// @PLAIN_END
 
 struct Board{
  u64 bb[2][6]{},occ[2]{},all=0,h=0,ph=0,nph[2]{},mh=0,jh=0;
@@ -383,6 +476,66 @@ int eval_fb(const Board&b){
 }
 // @FB_END
 
+// @MLP_START
+#ifndef PLAIN
+// Counts a tiny net cannot see for itself: mobility, who attacks whom, king pressure, pawn structure.
+// 48 per side, side to move first, in the order of FINAL in train/fast_train.py.
+typedef u64 V4 __attribute__((vector_size(32)));
+AI void dfeat(const Board&b,u8*d){
+ constexpr u64 FH=F1<<7,A1=~0ull,LS=0x55AA55AA55AA55AAull;
+ u64 a[2][7]{},w2[2]{},kb[2],kr[2],oc=b.all;
+ auto pa=[](u64 x){RT((x&~F1)<<7)|((x&~FH)<<9);};
+ // Slider rays of a whole piece set at once. Lanes are the shifts 8,1,9,7: one vector goes up, the other down.
+ constexpr V4 sh={8,1,9,7},ml={A1,~F1,~F1,~FH},mr={A1,~FH,~FH,~F1};
+ V4 em=V4{~oc,~oc,~oc,~oc},p=em&ml,q=em&mr,p2=p&(p<<sh),q2=q&(q>>sh),p4=p2&(p2<<2*sh),q4=q2&(q2>>2*sh);
+ auto sl=[&](u64 x,u64 y,u64&o,u64&z){
+  V4 g={x,x,y,y},h=g;
+  g|=p&(g<<sh);g|=p2&(g<<2*sh);g|=p4&(g<<4*sh);
+  h|=q&(h>>sh);h|=q2&(h>>2*sh);h|=q4&(h>>4*sh);
+  g=((g<<sh)&ml)|((h>>sh)&mr);
+  o=g[0]|g[1];z=g[2]|g[3];
+ };
+ F(c,2){
+  u64*A=a[c],y,z;const u64*w=b.bb[c];
+  A[P]=c?((w[P]&~F1)>>9)|((w[P]&~FH)>>7):pa(w[P]);
+  for(u64 x=w[N];x;)A[N]|=NA[plsb(x)];
+  sl(w[R],w[BI],A[R],A[BI]);
+  sl(w[Q],w[Q],y,z);A[Q]=y|z;
+  sl(w[K],w[K],kr[c],kb[c]);
+  A[K]=KA[b.ksq(c)];
+  F(t,6){w2[c]|=A[6]&A[t];A[6]|=A[t];}
+ }
+ auto f=[&](u64 x){*d++=pcnt(x);};
+ F(i,2){
+  int c=b.side^i,e=!c,k=b.ksq(e),xr=c*56,s=0,t=0;
+  const u64*A=a[c],*X=a[e],*o=b.bb[c],*v=b.bb[e];
+  u64 nk=~X[6],rg=KA[k],m=~(b.occ[c]|X[P]);
+  F(t,4)f(A[t+1]&m);
+  m&=~(X[N]|X[BI]);f(A[R]&m);f(A[Q]&m&~X[R]);
+  F(t,4)F(u,4)if(t!=u+1)f(A[t]&v[u+1]);
+  F(u,3)f(A[6]&nk&v[u]);
+  f(A[Q]&rg);f(w2[c]&~X[P]&rg);
+  f(A[N]&NA[k]&nk);f(A[R]&kr[e]&nk);f(A[Q]&(kb[e]|kr[e])&nk);
+  // Pawn terms: flip the board so that our pawns always move up.
+  auto g=[&](u64 x){RT c?__builtin_bswap64(x):x;};
+  auto dn=[](u64 x){x|=x>>8;x|=x>>16;RT x|x>>32;};
+  auto sd=[](u64 x){RT((x&~F1)>>1)|((x&~FH)<<1);};
+  auto ds=[](int x,int y){RT min(5,max(abs(x/8-y/8),abs(x%8-y%8)));};
+  u64 p=g(o[P]),ep=g(v[P]),oo=g(oc),y=p<<8,q=p&~dn((ep|sd(ep))>>8),fl=(dn(p)&255)*F1,ef=(dn(ep)&255)*F1,r=g(o[R])&~fl,u=y&~oo&~g(X[P]);
+  F(t,3)f(q&(255ull<<(24+t*8)));
+  y|=y<<8;y|=y<<16;y|=y<<32;
+  f((q<<8)&oo);f(p&~sd(fl));f(p&y);f(p&pa(p));f(p&((p&~FH)<<1));
+  f(r&~ef);f(r&ef);*d++=pcnt(o[BI])>1;
+  f(pa(u)&g(v[N]|v[BI]|v[R]|v[Q]));
+  f((p<<8)&oo);
+  for(q<<=8;q;){int j=plsb(q)^xr;s+=ds(j,b.ksq(c));t+=ds(j,k);}
+  *d++=s;*d++=t;
+  f(o[P]&((o[BI]&LS?LS:0)|(o[BI]&~LS?~LS:0)));
+  F(t,5)f(o[t]);
+ }
+}
+#endif
+// @MLP_END
 struct Acc{alignas(32)i16 v[2][(NH+15)&~15];int ks[2];}nst[MP+4];
 int nsp=0;
 AI const i16*wp(int s,int k,int c,int p,int sq){RT&nfw[size_t(nfi(s,k,c,p,sq))*NH];}
@@ -416,7 +569,44 @@ inline void npush(const Board&b,u16 m,int mv,int cp){
  }
 }
 AI void npop(){if(non&&nsp>0)--nsp;}
-inline int neval(const Board&b){
+// @MLP_START
+#ifndef PLAIN
+// Hidden layer: 16-bit sums over 16 inputs at a time, which tools/pack_64k.py checks can never overflow.
+#if __x86_64__&&__GLIBC__&&__GNUC__>10
+__attribute__((target("avx2")))void hid(const u8*q,int*h){
+ F(j,NMH)h[j]=nlb[j];
+ for(int i=0;i<NI;i+=16){
+  VH s[NMH/16]{};
+  F(k,8){i16 v;memcpy(&v,q+i+2*k,2);F(g,NMH/16)s[g]+=(VH)__builtin_ia32_pmaddubsw256((VB)(v-VH{}),((VB*)nm)[(i/2+k)*(NMH/16)+g]);}
+  F(g,NMH/16)F(j,16)h[g*16+j]+=s[g][j]*(i<2*NH?1:16);  // one flat loop over j would not vectorize
+ }
+}
+__attribute__((target("default")))
+#endif
+void hid(const u8*q,int*h){F(j,NMH){h[j]=nlb[j];F(i,NI)h[j]+=q[i]*nm[nmi(i,j)]*(i<2*NH?1:16);}}
+TC int neval(const Board&b){
+// @FB_CALL_START
+ if(!non)RT eval_fb(b);
+// @FB_CALL_END
+ int ob=CL((pcnt(b.all)-2)/4,0,7),y=0,h[NMH];
+ const i16*RS w=nw+ob*NZ;
+ alignas(32)i16 x[NZ];alignas(32)u8 q[NI];
+ F(k,2){
+  const i16*RS u=nst[nsp].v[b.side^k];
+  F(i,NH){i16 v=u[i]<0?0:u[i]>32?32:u[i];x[k*NH+i]=v*=v;q[k*NH+i]=(v+4)>>3;}
+ }
+ dfeat(b,q+2*NH);
+ F(i,NDF)x[2*NH+i]=q[2*NH+i]*128;
+ hid(q,h);
+ F(j,NMH)x[NI+j]=CL(h[j]>>2,0,1024);
+ F(i,NZ)y+=x[i]*w[i];
+ RT(y/8+nob[ob])*NSC/8192;
+}
+#endif
+// @MLP_END
+// @PLAIN_START
+#ifdef PLAIN
+TC int neval(const Board&b){
 // @FB_CALL_START
  if(!non)RT eval_fb(b);
 // @FB_CALL_END
@@ -453,6 +643,8 @@ inline int neval(const Board&b){
  RT((sum/NQA+nob[ob])*NSC)/(NQA*NQB);
 // @NSA_DIV_END
 }
+#endif
+// @PLAIN_END
 
 struct TTE{u64 key;u16 bm;i16 sc,ev;u8 d,ba;};
 int s2tt(int s,int p){RT s>=MTH?s+p:(s<=-MTH?s-p:s);}
@@ -477,27 +669,29 @@ AI void pref(u64 h){__builtin_prefetch(&tte[tti(h)],0,3);}
 #else
 AI void pref(u64){}
 #endif
-AI bool probe(u64 h,TTE&o){const TTE&s=tte[tti(h)];if(s.key==((h&~255ull)|ggen)&&(s.ba&3)){o=s;RT 1;}RT 0;}
-AI void store(u64 h,u16 bm,int sc,int ev,int d,u8 bd,int p){
- TTE&s=tte[tti(h)];u64 k=(h&~255ull)|ggen;u8 dd=CL(d,0,255),ob=s.ba&3,oa=s.ba>>2;bool st=(s.key&255)!=ggen,sm=s.key==k&&ob;
- if(sm&&bd!=1&&dd+4<s.d){if(bm)s.bm=bm;s.ba=ob|(ttag<<2);RT;}
+AI bool probe(u64 h,TTE&o){const TTE&s=tte[tti(h)];if(s.key==((h&~255ull)|ggen)){o=s;RT 1;}RT 0;}
+// Remember a fresh static eval unless the slot holds something worth more.
+AI void stev(u64 h,int ev){TTE&s=tte[tti(h)];if(!(s.ba&3)||s.d<2||s.ba>>3!=ttag||(s.key&255)!=ggen)s={(h&~255ull)|ggen,0,0,i16(ev),0,u8(ttag<<3)};}
+AI void store(u64 h,u16 bm,int sc,int ev,int d,u8 bd,int p,bool pvn){
+ TTE&s=tte[tti(h)];u64 k=(h&~255ull)|ggen;u8 dd=CL(d,0,255),ob=s.ba&3,oa=s.ba>>3;bool st=(s.key&255)!=ggen,sm=s.key==k&&ob;
+ if(sm&&bd!=1&&dd+4<s.d){if(bm)s.bm=bm;s.ba=(s.ba&7)|(ttag<<3);RT;}
  if(!ob||st||oa!=ttag||sm||bd==1||dd+2>=s.d){
   if(bm||!sm)s.bm=bm;
   s.key=k;s.sc=s2tt(sc,p);s.ev=ev==NOEV?NOEV:CL(ev,-30000,30000);
-  s.d=dd;s.ba=(bd&3)|(ttag<<2);
+  s.d=dd;s.ba=bd|(pvn<<2)|(ttag<<3);
  }
 }
 
 using Clk=chrono::steady_clock;
-template<class A_>void hv3(A_&a){for(auto&x:a)for(auto&y:x)for(auto&v:y)v/=2;}
+template<class A_>void hv3(A_&a,int k){for(auto&x:a)for(auto&y:x)for(auto&v:y)v=v*k/64;}
 int cap_p(const Board&b,u16 m){RT mfl(m)==FE?P:b.ml[mt(m)];}
 
 constexpr int HM9=16384,CS9=16384,CM9=CS9-1,CSC9=256,CMX9=CSC9*96,PS9=256,PM9=PS9-1;
 u64 nodes=0,maxn=~0ull,hst[1024]{},rn[4096]{};
-int sel=0,cont=15,maxd=64,hlen=0,pvl[MP]{},evs[MP]{},mp[MP]{},mto[MP]{},nmp_p=0,isc=-INF;
+int sel=0,cont=15,maxd=64,hlen=0,pvl[MP]{},evs[MP]{},mp[MP]{},mto[MP]{},rdc[MP]{},cfc[MP+4]{},rdp=0,nmp_p=0,isc=-INF;
 i64 soft=1ll<<60,hard=1ll<<60;bool ft=0,stop=0;
 Clk::time_point t0;
-u16 pv[MP][MP]{},excl[MP]{},ibm=0;u8 dext[MP]{};vector<u16>alw;
+u16 pv[MP][MP]{},excl[MP]{},ibm=0;bool tpv[MP]{};vector<u16>alw;
 AI void ph_(u64 h){hst[hlen++]=h;pref(h);}
 struct{
  u16 kil[MP][2],cmv[64][64];
@@ -513,105 +707,6 @@ AI bool is_rep(const Board&b,int ply){
  for(int k=2;k<=lim;k+=2)if(hst[hlen-1-k]==b.h&&(++rp>=2||k<=ply))RT 1;
  RT 0;
 }
-u8 kdw[49152],kdt[393216],krm[393216];
-int kque[393216];
-bool kdone=0;
-AI int kidx(int w,int b,int p,int s){RT(((w*64+b)*48+(((p>>3)-1)*8+(p&7))))*2+s;}
-AI int kpsq(int i){RT((((i>>3)+1)<<3)|(i&7));}
-AI int kbkm(int w,int b,int p){
- int n=0;
- for(u64 x=KA[b];x;){
-  int d=plsb(x);
-  if(d==w||((KA[w]>>d)&1))continue;
-  if(d==p||!((PA[0][p]>>d)&1))++n;
- }
- RT n;
-}
-AI bool kpromo(int w,int b,int p){
- int q=p+8;
- if(q==w||q==b)RT 0;
- F(t,4){
-  u64 occ=B1(w)|B1(b)|B1(q);
-  u64 at=t==0?(ratt(q,occ)|batt(q,occ)):t==1?ratt(q,occ):t==2?NA[q]:batt(q,occ);
-  bool hs=0,cp=0;
-  for(u64 x=KA[b];x;){
-   int d=plsb(x);
-   if(d==w||((KA[w]>>d)&1))continue;
-   if(d==q){cp=hs=1;continue;}
-   if(!((at>>d)&1))hs=1;
-  }
-  if(!hs){if((at>>b)&1)RT 1;continue;}
-  if(t<2&&!cp)RT 1;
- }
- RT 0;
-}
-void kgen(){
- if(kdone)return;
- kdone=1;
- int qh=0,qt=0;
- auto mark=[&](int id,int nd){
-  if((kdw[id>>3]>>(id&7))&1)return;
-  kdw[id>>3]|=u8(1u<<(id&7));
-  kdt[id]=u8(nd);
-  kque[qt++]=id;
- };
- F(w,64)F(b,64)F(pi,48){
-  int p=kpsq(pi);
-  if(w==b||p==w||p==b||((KA[w]>>b)&1))continue;
-  F(s,2){
-   if(s==1&&((PA[0][p]>>b)&1))continue;
-   int id=kidx(w,b,p,s);
-   if(s==0){
-    int n=kbkm(w,b,p);
-    krm[id]=u8(n);
-    if(!n&&((PA[0][p]>>b)&1))mark(id,0);
-   }else if((p>>3)==6&&kpromo(w,b,p))mark(id,0);
-  }
- }
- while(qh<qt){
-  int id=kque[qh++],s=id&1,tmp=id>>1,pi=tmp%48;
-  tmp/=48;
-  int b=tmp%64,w=tmp/64,p=kpsq(pi),nd=kdt[id]+1;
-  if(s==0){
-   if(!((PA[0][p]>>b)&1)){
-    for(u64 x=KA[w];x;){
-     int wp=plsb(x);
-     if(wp==b||wp==p||((KA[b]>>wp)&1))continue;
-     mark(kidx(wp,b,p,1),nd);
-    }
-   }
-   int pp=p-8;
-   if((p>>3)>=2&&pp!=w&&pp!=b&&!((PA[0][pp]>>b)&1))mark(kidx(w,b,pp,1),nd);
-   if((p>>3)==3){
-    int p2=p-16,md=p-8;
-    if(p2!=w&&p2!=b&&md!=w&&md!=b&&!((PA[0][p2]>>b)&1))mark(kidx(w,b,p2,1),nd);
-   }
-  }else{
-   for(u64 x=KA[b];x;){
-    int bp=plsb(x);
-    if(bp==w||bp==p||((KA[w]>>bp)&1))continue;
-    int pid=kidx(w,bp,p,0);
-    if((kdw[pid>>3]>>(pid&7))&1)continue;
-    if(--krm[pid]==0)mark(pid,nd);
-   }
-  }
- }
-}
-AI int kprobe(const Board&b,int&d){
- d=0;
- if(pcnt(b.all)!=3)RT 0;
- u64 pw=b.bb[0][P]|b.bb[1][P];
- if(!pw||(pw&(pw-1)))RT 0;
- kgen();
- int wk,bk,p,ps,stm;
- if(b.bb[0][P]){ps=0;wk=b.ksq(0);bk=b.ksq(1);p=zz0(pw);stm=b.side==0;}
- else{ps=1;wk=b.ksq(1)^56;bk=b.ksq(0)^56;p=zz0(pw)^56;stm=b.side==1;}
- int id=kidx(wk,bk,p,stm);
- if(!((kdw[id>>3]>>(id&7))&1))RT 1;
- d=kdt[id];
- if(int(b.hm)+d+1>=100)RT 0;
- RT b.side==ps?2:3;
-}
 // Drawish endgame scale (/64): pawnless side ahead by at most a minor, or pure opposite-coloured bishops.
 inline int egs_scale(const Board&b,int v){
  int w=v>0?b.side:!b.side,l=!w;
@@ -623,29 +718,26 @@ inline int egs_scale(const Board&b,int v){
  RT 64;
 }
 AI int raw_ev(const Board&b){
- int kd=0,kr=kprobe(b,kd);
- if(kr==1)RT 0;
- if(kr>=2){int ws=CL(950-kd*10,300,950);RT kr==2?ws:-ws;}
  int s=neval(b),mat=pcnt(b.bb[0][N]|b.bb[1][N]|b.bb[0][BI]|b.bb[1][BI])*3+pcnt(b.bb[0][R]|b.bb[1][R])*5+pcnt(b.bb[0][Q]|b.bb[1][Q])*9;
  // Calibrate the raw network score before applying search corrections.
- s=s*(540+mat*3)/1024;
+ s=s*(/*@EVB 300 900*/591*16+mat*/*@EVM 0 120*/52)/16384;
  s=s*egs_scale(b,s)/64;
  RT b.hm>12?s*max(100,200-int(b.hm))/200:s;
 }
 AI u64 pkh(const Board&b){RT b.ph^ZP[0][K][b.ksq(0)]^ZP[1][K][b.ksq(1)];}
 AI int cdel(const Board&b,int p){
- int s=b.side,o=s?56:0,d=T.pc[s][b.ph&CM9]+T.pkc[s][pkh(b)&CM9]*3/4+(T.npc[s][0][b.nph[0]&CM9]+T.npc[s][1][b.nph[1]&CM9])*3/4+(T.mc[s][b.mh&CM9]+T.jc[s][b.jh&CM9])/2;
- if(p>=1&&mp[p-1]!=NO)d+=T.cc1[mp[p-1]][mto[p-1]^o]/2;
+ int s=b.side,o=s?56:0,d=T.pc[s][b.ph&CM9]*/*@CHA 0 128*/54+T.pkc[s][pkh(b)&CM9]*/*@CHB 0 128*/50+(T.npc[s][0][b.nph[0]&CM9]+T.npc[s][1][b.nph[1]&CM9])*/*@CHC 0 128*/59+T.mc[s][b.mh&CM9]*/*@CHD 0 128*/51+T.jc[s][b.jh&CM9]*/*@CHE 0 128*/44;
+ if(p>=1&&mp[p-1]!=NO)d+=T.cc1[mp[p-1]][mto[p-1]^o]*/*@CHF 0 128*/59;
  if(p>=2&&mp[p-2]!=NO){
-  d+=T.cc2[mp[p-2]][mto[p-2]^o]/3;
-  if(mp[p-1]!=NO)d+=T.ccp[mp[p-2]][mto[p-2]^o][mp[p-1]][mto[p-1]^o]/2;
+  d+=T.cc2[mp[p-2]][mto[p-2]^o]*/*@CHG 0 96*/11;
+  if(mp[p-1]!=NO)d+=T.ccp[mp[p-2]][mto[p-2]^o][mp[p-1]][mto[p-1]^o]*/*@CHH 0 128*/35;
  }
- RT d/CSC9;
+ RT d/(CSC9*64);
 }
 AI int ce(const Board&b,int r,int p){RT CL(r+cdel(b,p),-MTH+100,MTH-100);}
 void uc(i16&sl,int sd,int w){sl=CL((sl*(256-w)+sd*w)/256,-CMX9,CMX9);}
 void upd_c(const Board&b,int p,int d,int df){
- int s=b.side,o=s?56:0,w=min(24,(d*d+2*d+1)/3),sd=CL(df*CSC9,-CMX9,CMX9);
+ int s=b.side,o=s?56:0,w=min(/*@CUX 8 80*/33,(d*d+2*d+1)/ /*@CUD 1 8*/1),sd=CL(df*CSC9,-CMX9,CMX9);
  uc(T.pc[s][b.ph&CM9],sd,w);uc(T.pkc[s][pkh(b)&CM9],sd,w);uc(T.npc[s][0][b.nph[0]&CM9],sd,w);uc(T.npc[s][1][b.nph[1]&CM9],sd,w);uc(T.mc[s][b.mh&CM9],sd,w);uc(T.jc[s][b.jh&CM9],sd,w);
  if(p>=1&&mp[p-1]!=NO)uc(T.cc1[mp[p-1]][mto[p-1]^o],sd,w);
  if(p>=2&&mp[p-2]!=NO){
@@ -669,18 +761,21 @@ void uh(int&e,int b){e+=b-e*abs(b)/HM9;}
 void uh16(i16&e,int b){e=CL(e+b-e*abs(b)/HM9,-HM9,HM9);}
 // Encode the moving piece and destination together. Mirror ranks for Black.
 int gch(int p,int t,int s){
- int o=s?56:0;
- int v=p>=1&&mp[p-1]!=NO?T.ch1[mp[p-1]][mto[p-1]^o][t^o]:0;
- if(p>=2&&mp[p-2]!=NO)v+=T.ch2[mp[p-2]][mto[p-2]^o][t^o]/2;
+ int o=s?56:0,v=0;
+ if(p>=1&&mp[p-1]!=NO)v=T.ch1[mp[p-1]][mto[p-1]^o][t^o]*/*@QH1 0 160*/70;
+ if(p>=2&&mp[p-2]!=NO)v+=T.ch2[mp[p-2]][mto[p-2]^o][t^o]*/*@QH2 0 128*/50;
+ if(p>=4&&mp[p-4]!=NO)v+=T.ch2[mp[p-4]][mto[p-4]^o][t^o]*/*@QH4 0 80*/14;
  RT v;
 }
 void uch(int p,int t,int bn,int s){
  int o=s?56:0;
  if(p>=1&&mp[p-1]!=NO)uh16(T.ch1[mp[p-1]][mto[p-1]^o][t^o],bn);
  if(p>=2&&mp[p-2]!=NO)uh16(T.ch2[mp[p-2]][mto[p-2]^o][t^o],bn);
+ if(p>=4&&mp[p-4]!=NO)uh16(T.ch2[mp[p-4]][mto[p-4]^o][t^o],bn/2);
 }
 int gph(const Board&b,int p,int t){RT p<6?T.phi[b.ph&PM9][p][t]:0;}
 void uph(const Board&b,int p,int t,int x){if(p<6)uh16(T.phi[b.ph&PM9][p][t],x);}
+AI int qh(const Board&b,int p,u16 m){int a=b.ml[mf(m)],t=mt(m);RT(T.hi[b.side][mf(m)][t]*/*@QHM 0 160*/49+gch(p,a*64+t,b.side)+gph(b,a,t)*/*@QHP 0 160*/73)/64;}
 
 AI u16 pick(ML&l,int*sc,int i,int&ms){
  int bi=i,bs=sc[i];for(int j=i+1;j<l.n;++j)if(sc[j]>bs){bs=sc[j];bi=j;}
@@ -694,7 +789,7 @@ struct MPick{
   km[0]=p_<MP?T.kil[p_][0]:0;km[1]=p_<MP?T.kil[p_][1]:0;km[2]=pr_?T.cmv[mf(pr_)][mt(pr_)]:0;
   F(k,3)if(km[k]==tm||mtact(km[k])||(k>0&&km[k]==km[0])||(k>1&&km[k]==km[1]))km[k]=0;
  }
- AI u16 next(int&ms,bool sl,bool sq,int hcut){
+ AI u16 next(int&ms,bool sq){
   for(;;){
    if(st==0){st=1;if(tm&&pseudo_ok(b,tm)){ms=2000000;RT tm;}}
    EI(st==1){
@@ -715,7 +810,7 @@ struct MPick{
     }
     st=3;
    }EI(st==3){
-    while(!sl&&ki<3){u16 m=km[ki++];if(m&&pseudo_ok(b,m)){ms=950000-ki*50000;RT m;}}
+    while(!sq&&ki<3){u16 m=km[ki++];if(m&&pseudo_ok(b,m)){ms=950000-ki*50000;RT m;}}
     st=4;
    }EI(st==4){
     if(sq&&!p7){st=6;continue;}
@@ -735,9 +830,8 @@ struct MPick{
      if(mpr(m))s=mppc(m)==N?750000:-600000;
      else{
       int pc=b.ml[mf(m)];
-      s=T.hi[b.side][mf(m)][mt(m)]+gch(ply,pc*64+mt(m),b.side)+gph(b,pc,mt(m));
-      s+=(bool(danger[pc]&B1(mf(m)))-bool(danger[pc]&B1(mt(m))))*SV[pc]*8;
-      if(s<hcut)continue;
+      s=qh(b,ply,m);
+      s+=(bool(danger[pc]&B1(mf(m)))-bool(danger[pc]&B1(mt(m))))*SV[pc]*/*@DGW 0 24*/7;
      }
      l.m[w]=m;sc[w++]=s;
     }
@@ -765,13 +859,14 @@ TC int qs(const Board&b,int al,int bt,int ply,bool chk){
  if(ply>=MP-1)RT ce(b,raw_ev(b),ply);
  if(ply>sel)sel=ply;
  ++nodes;
- u16 tm=0;TTE te{};bool ht=probe(b.h,te);
- if(ht){tm=te.bm;int ts=sftt(te.sc,ply),bd=te.ba&3;if(bd==1||(bd==2&&ts>=bt)||(bd==3&&ts<=al))RT ts;}
+ u16 tm=0;TTE te{};bool ht=probe(b.h,te);int bd=0,ts=0;
+ if(ht){tm=te.bm;ts=sftt(te.sc,ply);bd=te.ba&3;if(bd==1||(bd==2&&ts>=bt)||(bd==3&&ts<=al))RT ts;}
  int oa=al,raw=NOEV,st=-INF;
  if(!chk){
-  raw=ht&&te.ev!=NOEV?te.ev:raw_ev(b);
+  if(ht&&te.ev!=NOEV)raw=te.ev;else{raw=raw_ev(b);if(!ht)stev(b.h,raw);}
   st=ce(b,raw,ply);
-  if(st>=bt)RT st;
+  if(bd&&abs(ts)<MTH&&(bd==2?ts>st:ts<st))st=ts;
+  if(st>=bt)RT abs(st)<MTH?(st+bt)/2:st;
   if(st>al)al=st;
  }
  ML l;if(chk)gen<0>(b,l);else gen<1>(b,l);int sc[256];
@@ -780,28 +875,41 @@ TC int qs(const Board&b,int al,int bt,int ply,bool chk){
   if(m==tm)sc[i]=2000000;
   EI(mpr(m))sc[i]=mppc(m)==Q?1500000:-500000;
   EI(mcap(m))sc[i]=1000000+SV[cap_p(b,m)]*16-SV[b.ml[mf(m)]];
-  else sc[i]=T.hi[b.side][mf(m)][mt(m)];
+  else sc[i]=qh(b,ply,m);
  }
  int best=chk?-INF:st,leg=0;u16 bm=0;
  F(i,l.n){
   int dm;u16 m=pick(l,sc,i,dm);
-  if(!chk){
-   if(mpr(m)&&mppc(m)!=Q)continue;
-   if(st+SV[cap_p(b,m)]+(mpr(m)?800:0)+180<al||!see_ge(b,m,0))continue;
+  if(best>-MTH){
+   if(chk){if(!mtact(m))continue;}
+   else{
+    if(mpr(m)&&mppc(m)!=Q)continue;
+    int fv=st+SV[cap_p(b,m)]+(mpr(m)?800:0)+/*@QSF 40 300*/163;
+    if(fv<=al){best=max(best,fv);continue;}
+   }
+   if(!see_ge(b,m,/*@QSE -100 60*/-5))continue;
   }
   Board nb=b;int mv=b.ml[mf(m)],cp=cap_p(b,m);
   if(!nb.make(m))continue;
   ++leg;mp[ply]=mv;mto[ply]=mt(m);ph_(nb.h);npush(nb,m,mv,cp);
   int s=-qs(nb,-bt,-al,ply+1,nb.chk(nb.side));
   --hlen;npop();if(stop)RT 0;
-  if(s>best){best=s;bm=m;if(s>al){al=s;if(s>=bt)break;}}
+  if(s>best){best=s;if(s>al){bm=m;al=s;if(s>=bt)break;}}
  }
  if(chk&&!leg)RT-MATE+ply;
- store(b.h,bm,best,raw,0,best>=bt?2:(best>oa?1:3),ply);
+ store(b.h,bm,best,raw,0,best>=bt?2:(best>oa?1:3),ply,te.ba&4);
  RT best;
 }
 
-TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
+// Alpha-beta. cn: null move allowed, cut: expected fail-high node, chk: side to move is in check, pr: previous move.
+// Direct check by m? Discovered checks are ignored.
+AI bool dck(const Board&b,u16 m){
+ int t=mt(m),k=b.ksq(!b.side),p=mpr(m)?mppc(m):b.ml[mf(m)];u64 z=B1(k),o=b.all^B1(mf(m));
+ if(p==P)RT PA[b.side][t]&z;
+ if(p==N)RT NA[t]&z;
+ RT(p!=R&&(BM[t]&z)&&p<K&&(batt(t,o)&z))||(p!=BI&&(RM[t]&z)&&p<K&&(ratt(t,o)&z));
+}
+TC int ab(const Board&b,int d,int ply,int al,int bt,bool cn,bool cut,bool chk,u16 pr){
  if(ply<MP)pvl[ply]=0;
  if(ply>sel)sel=ply;
  if(chk_lim())RT 0;
@@ -813,142 +921,156 @@ TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
   int ra=max(al,-MATE+ply),rb=min(bt,MATE-ply-1);if(ra>=rb)RT ra;
  }
  if(ply>=MP-1)RT ce(b,raw_ev(b),ply);
- bool chk=b.chk(b.side);if(chk)++d;
- if(d<=0)RT qs(b,al,bt,ply,0);
- ++nodes;
- u16 tm=0;TTE te{};bool ht=0;
- if(!ex&&probe(b.h,te)){
-  ht=1;tm=te.bm;
-  if(!ipv&&te.d>=d){
-   int ts=sftt(te.sc,ply),bd=te.ba&3;
-   if(bd==1||(bd==2&&ts>=bt)||(bd==3&&ts<=al)){
-    if(ts>=bt&&tm&&!mtact(tm))uh(T.hi[b.side][mf(tm)][mt(tm)],min(1600,120*d));
-    RT ts;
-   }
+ if(d<=0)RT qs(b,al,bt,ply,chk);
+ ++nodes;cfc[ply+2]=0;
+ u16 tm=0;TTE te{};bool ht=!ex&&probe(b.h,te);int tb=0,tv=0;
+ if(!ex)tpv[ply]=ipv||(ht&&te.ba&4);
+ if(ht){
+  tm=te.bm;tb=te.ba&3;tv=sftt(te.sc,ply);
+  if(!ipv&&te.d>=d&&(tb==1||(tb==2&&tv>=bt)||(tb==3&&tv<=al))){
+   if(tv>=bt&&tm&&!mtact(tm))uh(T.hi[b.side][mf(tm)][mt(tm)],min(1600,/*@TTB 0 300*/129*d));
+   RT tv;
   }
  }
- int raw=chk?-INF:(ht&&te.ev!=NOEV?te.ev:raw_ev(b));
- int sev=chk?-INF:ce(b,raw,ply);
- evs[ply]=sev;dext[ply]=ply?dext[ply-1]:0;
- // Reward the previous quiet move for lowering the opposing evaluation.
- if(!ex&&!chk&&pr&&!mtact(pr)&&evs[ply-1]!=-INF){
-  int gain=CL(-4*(sev+evs[ply-1]),-800,800);
-  uh(T.hi[b.side^1][mf(pr)][mt(pr)],gain);
+ // Static evaluation: raw net score, corrected score, then the TT score when its bound is tighter.
+ int raw=NOEV,sev=ex?evs[ply]:-INF;
+ if(!chk&&!ex){if(ht&&te.ev!=NOEV)raw=te.ev;else{raw=raw_ev(b);if(!ht)stev(b.h,raw);}sev=ce(b,raw,ply);}
+ evs[ply]=sev;int ev=sev;
+ if(!chk&&tb&&abs(tv)<MTH&&(tb==1||(tb==2?tv>ev:tv<ev)))ev=tv;
+ bool wors=0,imp=!chk&&ply>1&&sev>(evs[ply-2]>-INF||ply<4?evs[ply-2]:evs[ply-4]);
+ if(!rt){
+  int pe=evs[ply-1],lr=rdc[ply-1];rdc[ply-1]=0;
+  if(!chk&&!ex&&pe>-INF&&pr){
+   // Reward the previous quiet move for lowering the opposing evaluation.
+   if(!mtact(pr))uh(T.hi[b.side^1][mf(pr)][mt(pr)],CL(-/*@EGM 0 12*/4*(sev+pe),-/*@EGX 200 2000*/860,/*@EGY 200 2000*/731));
+   // Revisit the reduction that led here now that both evaluations are known.
+   wors=sev>-pe;
+   if(lr>2&&!wors)++d;
+   if(lr>0&&d>1&&sev+pe>/*@HSD 10 200*/37)--d;
+  }
  }
- bool imp=!chk&&ply>=2&&evs[ply-2]!=-INF&&sev>evs[ply-2];
 
- if(!ipv&&!chk&&!ex){
-  if(d<=8&&abs(bt)<MTH){int mg=65*d-(imp?45:0);if(sev-mg>=bt)RT sev-mg;}
-  if(d<=2&&sev+240*d<=al){int q=qs(b,al,bt,ply,0);if(q<=al)RT q;}
-  bool tn=!(ht&&(te.ba&3)==3&&sftt(te.sc,ply)<bt);
-  if(cnull&&tn&&d>=3&&ply>=nmp_p&&sev>=bt&&b.has_np(b.side)){
-   int r=3+d/3+min(3,(sev-bt)/200),nd=max(0,d-1-r);
+ if(!ipv&&!chk&&!ex&&abs(bt)<MTH){
+  if(ev+/*@RZB 50 500*/142+/*@RZM 10 200*/58*d*d<=al){int q=qs(b,al,bt,ply,0);if(q<=al)RT q;}
+  int mg=/*@RFM 20 100*/55*d-(imp?/*@RFI 0 100*/41:0)-(wors?/*@RFW 0 50*/14:0);
+  if(d<=/*@RFD 6 14*/9&&!tpv[ply]&&ev-mg>=bt)RT bt+(ev-bt)*/*@RFB 0 64*/37/64;
+  if(cn&&d>=2&&ply>=nmp_p&&ev>=bt&&sev>=bt+/*@NMB -50 200*/37-/*@NMD 0 40*/1*d&&b.has_np(b.side)){
+   int r=/*@NMR 2 6*/2+d/3+min(3,(ev-bt)/ /*@NME 60 400*/160),nd=max(0,d-1-r);
    mp[ply]=NO;Board nb=b;nb.make_null();ph_(nb.h);
-   int s=-ab(nb,nd,ply+1,-bt,-bt+1,0,!cut,0);--hlen;
+   int s=-ab(nb,nd,ply+1,-bt,-bt+1,0,!cut,0,0);--hlen;
    if(stop)RT 0;
    if(s>=bt){
     int ret=s>=MTH?bt:s;if(d<14||nmp_p>0)RT ret;
-    nmp_p=ply+3*nd/4;int v=ab(b,nd,ply,bt-1,bt,0,0,pr);nmp_p=0;
+    nmp_p=ply+3*nd/4;int v=ab(b,nd,ply,bt-1,bt,0,0,0,pr);nmp_p=0;
     if(stop)RT 0;
     if(v>=bt)RT ret;
    }
   }
-  if(d>=5&&abs(bt)<MTH){
-   int pb=min(MTH-1,bt+200),pd=d-4;ML cs;gen<1>(b,cs);
+  int pb=bt+/*@PCB 50 300*/159-(imp?/*@PCI 0 100*/38:0);
+  if(d>=5&&!(tb&&te.d>=d-3&&tv<pb)){
+   ML cs;gen<1>(b,cs);
    F(i,cs.n){
     u16 cm=cs.m[i];if(!see_ge(b,cm,pb-sev))continue;
     Board nb=b;int mv=b.ml[mf(cm)],cp=cap_p(b,cm);
     if(!nb.make(cm))continue;
     mp[ply]=mv;mto[ply]=mt(cm);ph_(nb.h);npush(nb,cm,mv,cp);
-    int ps=-qs(nb,-pb,-pb+1,ply+1,nb.chk(nb.side));
-    if(ps>=pb)ps=-ab(nb,pd,ply+1,-pb,-pb+1,1,!cut,cm);
+    bool gc=nb.chk(nb.side);
+    int ps=-qs(nb,-pb,-pb+1,ply+1,gc);
+    if(ps>=pb)ps=-ab(nb,d-4,ply+1,-pb,-pb+1,1,!cut,gc,cm);
     --hlen;npop();
     if(stop)RT 0;
-    if(ps>=pb)RT ps;
+    if(ps>=pb){store(b.h,cm,ps,raw,d-3,2,ply,tpv[ply]);RT ps;}
    }
   }
  }
- if(d>=3&&!tm&&!ex)--d;
+ if(d>=/*@IIR 2 8*/8&&!tm&&!ex)--d;
 
  MPick mpk(b,tm,ply,pr);
- int oa=al,best=-INF,leg=0,qc=0,cc=0,ms=0;u16 bm=0;bool ttc=tm&&mtact(tm);
+ int oa=al,best=-INF,mc=0,leg=0,qc=0,cc=0,ms=0;u16 bm=0;bool ttc=tm&&mtact(tm),np=b.has_np(b.side),sq=0;
  pair<u16,int>qt[64];struct{int a,t,v;}ct[32];
- bool fpb=!ipv&&!chk&&d<=3&&abs(al)<MTH&&sev+110*d<=al;
- int lmpl=max(2,(3+d*d)/(imp?1:2));
+ int bon=min(/*@HBX 800 4000*/1664,d*/*@HBM 60 400*/199),mal=min(/*@HMX 800 4000*/1860,d*/*@HMM 60 400*/285),cu=abs(raw-sev);
 
- for(;;){
-  bool lp=leg&&best>-MTH&&!chk,sl=lp&&!ipv&&d<=4&&leg>=lmpl,sq=sl||(lp&&fpb);
-  u16 m=mpk.next(ms,sl,sq,(lp&&!ipv&&d<=4)?-2048*d:-100000);if(!m)break;
+ while(u16 m=mpk.next(ms,sq)){
   if(m==ex||(rt&&!alw.empty()&&find(alw.begin(),alw.end(),m)==alw.end()))continue;
-  bool iq=!mtact(m),iqp=mpr(m)&&mppc(m)==Q;
-  if(lp){
-   if(iq){
-    if(sl||(fpb&&ms<800000)||(d<=5&&ms<800000&&!see_ge(b,m,-60*d))||(!ipv&&d<=4&&ms<-2048*d)){
-     if(!ipv&&d<=4&&ms<-2048*d&&mpk.st==5&&!mpk.p7)mpk.st=6;
-     continue;
-    }
-   }EI(d<=5&&!iqp&&!see_ge(b,m,-100*d))continue;
-  }
-  int ext=0;
-  if(!rt&&d>=8&&m==tm&&!ex&&ht&&te.d>=d-3&&((te.ba&3)==1||(te.ba&3)==2)){
-   int ts=sftt(te.sc,ply);
-   if(abs(ts)<MTH-100){
-    int sb=max(-MTH+1,ts-d*2);excl[ply]=m;
-    int ss=ab(b,(d-1)/2,ply,sb-1,sb,1,cut,pr);excl[ply]=0;
-    if(ply<MP)pvl[ply]=0;
-    if(stop)RT 0;
-    if(ss<sb){ext=1;if(!ipv&&ss<sb-25&&dext[ply]<6){ext=2;++dext[ply];}}
-    EI(sb>=bt)RT sb;EI(ts>=bt)ext=-1;
+  ++mc;
+  bool iq=!mtact(m);
+  int a=b.ml[mf(m)],t=mt(m),v=cap_p(b,m),nd=d-1,ext=0;
+  int hh=iq?qh(b,ply,m):(a<6&&v<6?T.chi[b.side][a][t][v]:0);
+  // Reduction in 1/1024 plies.
+  int r=/*@LMB 0 2048*/418+LG[min(d,255)]*LG[min(mc,255)]/ /*@LMD 1400 3600*/2708;
+  r+=(cut?/*@LMC 0 4000*/1504+(tm?0:/*@LMN 0 2000*/383):0)+(imp?0:/*@LMI 0 2000*/676)+(ttc?/*@LMT 0 2000*/771:0)+(cfc[ply+1]>2?/*@LMF 0 2000*/1076:0)
+   -(tpv[ply]?/*@LMP 0 3000*/633+(ipv?/*@LMV 0 2000*/178:0)+(tb&&tv>al?/*@LMX 0 2000*/279:0)+(ht&&te.d>=d?/*@LMY 0 2000*/343:0):0)-(chk?/*@LMK 0 2000*/924:0)-(iq&&ms>=800000?/*@LMQ 0 2000*/736:0)+(al>oa?/*@LMA 0 2000*/603:0)-(chk?0:min(cu,100)*/*@LMU 0 40*/14)-hh*128/(iq?/*@LMH 300 2000*/1032:/*@LMJ 300 2000*/959);
+  if(!rt&&np&&best>-MTH){
+   int ld=max(0,nd-r/1024);
+   if(iq&&!dck(b,m)){
+    if(mc>(/*@LPB 1 10*/5+d*d)/(2-imp)){sq=1;continue;}
+    if(hh<-/*@HPM 1000 8000*/4186*d)continue;
+    if(!chk&&ld<9&&sev+/*@FPB 0 250*/73+/*@FPM 20 150*/87*ld<=al){sq=1;continue;}
+    if(!see_ge(b,m,-/*@SQM 5 60*/18*ld*ld))continue;
+   }else{
+    if(!chk&&ld<7&&sev+/*@FCB 0 400*/166+/*@FCM 20 200*/100*ld+SV[v]+hh/64<=al&&!mpr(m))continue;
+    if(!see_ge(b,m,-/*@SCM 30 200*/106*d))continue;
    }
   }
-  int a=b.ml[mf(m)],v=cap_p(b,m);
-  Board nb=b;if(!nb.make(m))continue;
-  mp[ply]=a;mto[ply]=mt(m);ph_(nb.h);npush(nb,m,a,v);++leg;
-  u64 n0=nodes;bool gc=nb.chk(nb.side);int nd=max(0,d-1+ext),s;
-  if(leg==1)s=-ab(nb,nd,ply+1,-bt,-al,1,!ipv&&!cut,m);
-  else{
-   // Deferred losing captures can also be reduced.
-   int r=0;bool lok=iq||ms<800000;
-   if(d>=3&&leg>=3&&lok&&!chk&&!gc){
-    int qh=iq?(ms<800000?ms:T.hi[b.side][mf(m)][mt(m)]+gch(ply,a*64+mt(m),b.side)+gph(b,a,mt(m))):0;
-    r=LMR[min(d,63)][min(leg,63)]-(ipv?1:(cut?-1:0))-imp+ttc-(ms>=800000)-CL(qh/6000,-2,2);
-    r=CL(r,0,max(0,nd-1));
-   }
-   s=-ab(nb,nd-r,ply+1,-al-1,-al,1,1,m);
-   if(s>al&&r>0){int rd=max(1,nd+(s>best+40+2*nd)-(s<best+nd));s=-ab(nb,rd,ply+1,-al-1,-al,1,!cut,m);}
-   if(s>al&&s<bt)s=-ab(nb,nd,ply+1,-bt,-al,1,0,m);
+  if(!rt&&m==tm&&!ex&&d>=/*@SED 4 9*/5&&te.d>=d-3&&tb&&tb<3&&abs(tv)<MTH-100&&ply<2*rdp){
+   int sb=tv-d*/*@SEM 4 48*/19/16;excl[ply]=m;
+   int ss=ab(b,(d-1)/2,ply,sb-1,sb,1,cut,chk,pr);excl[ply]=0;
+   if(ply<MP)pvl[ply]=0;
+   if(stop)RT 0;
+   if(ss<sb)ext=1+(!ipv&&ss<sb-/*@SE2 2 60*/13)+(!ipv&&iq&&ss<sb-/*@SE3 20 200*/69);
+   EI(ss>=bt&&abs(ss)<MTH)RT ss;
+   EI(tv>=bt)ext=-2;
+   EI(cut)ext=-1;
   }
+  Board nb=b;if(!nb.make(m)){--mc;continue;}
+  mp[ply]=a;mto[ply]=t;ph_(nb.h);npush(nb,m,a,v);++leg;
+  u64 n0=nodes;bool gc=nb.chk(nb.side);int s=0;nd+=ext;
+  if(d>1&&mc>1+rt){
+   if(gc)r-=/*@LMG 0 2000*/989;
+   int rd=CL(nd-r/1024,1,max(1,nd));
+   rdc[ply]=nd-rd;
+   s=-ab(nb,rd,ply+1,-al-1,-al,1,1,gc,m);rdc[ply]=0;
+   if(s>al&&rd<nd){
+    nd+=(s>best+/*@LDD 10 120*/46+2*nd)-(s<best+/*@LDS 0 40*/5);
+    if(nd>rd)s=-ab(nb,nd,ply+1,-al-1,-al,1,!cut,gc,m);
+    if(iq&&!stop&&(s<=al||s>=bt))uch(ply,a*64+t,s>al?bon:-mal,b.side);
+   }
+  }EI(!ipv||mc>1)s=-ab(nb,nd,ply+1,-al-1,-al,1,!cut,gc,m);
+  if(ipv&&(mc<2||s>al))s=-ab(nb,nd,ply+1,-bt,-al,1,0,gc,m);
   --hlen;npop();
-  if(rt)rn[(mf(m)<<6)|mt(m)]+=nodes-n0;
+  if(rt)rn[(mf(m)<<6)|t]+=nodes-n0;
   if(stop)RT 0;
   if(s>best){
-   best=s;bm=m;
+   best=s;
    if(s>al){
-    al=s;if(rt){ibm=m;isc=s;}
+    bm=m;al=s;if(rt){ibm=m;isc=s;}
     if(ipv&&ply<MP){
      pv[ply][0]=m;int cl=ply+1<MP?min(pvl[ply+1],MP-ply-2):0;
      if(cl>0)memcpy(&pv[ply][1],&pv[ply+1][0],cl*2);
      pvl[ply]=1+cl;
     }
     if(s>=bt){
-     int bon=min(2000,d*160);
+     cfc[ply]+=ext<2;
      if(iq){
       if(ply<MP&&T.kil[ply][0]!=m){T.kil[ply][1]=T.kil[ply][0];T.kil[ply][0]=m;}
       if(pr)T.cmv[mf(pr)][mt(pr)]=m;
-      uh(T.hi[b.side][mf(m)][mt(m)],bon);uch(ply,a*64+mt(m),bon,b.side);uph(b,a,mt(m),bon);
-      F(k,qc){u16 qm=qt[k].first;uh(T.hi[b.side][mf(qm)][mt(qm)],-bon);uch(ply,qt[k].second*64+mt(qm),-bon,b.side);uph(b,qt[k].second,mt(qm),-bon);}
-     }EI(mcap(m)&&a<6&&v<6)uh(T.chi[b.side][a][mt(m)][v],bon);
-     F(k,cc)uh(T.chi[b.side][ct[k].a][ct[k].t][ct[k].v],-bon);
+      uh(T.hi[b.side][mf(m)][t],bon);uch(ply,a*64+t,bon,b.side);uph(b,a,t,bon);
+      F(k,qc){u16 qm=qt[k].first;uh(T.hi[b.side][mf(qm)][mt(qm)],-mal);uch(ply,qt[k].second*64+mt(qm),-mal,b.side);uph(b,qt[k].second,mt(qm),-mal);}
+     }EI(mcap(m)&&a<6&&v<6)uh(T.chi[b.side][a][t][v],bon);
+     F(k,cc)uh(T.chi[b.side][ct[k].a][ct[k].t][ct[k].v],-mal);
      break;
     }
    }
   }
-  if(iq&&qc<64)qt[qc++]={m,a};EI(mcap(m)&&a<6&&v<6&&cc<32)ct[cc++]={a,mt(m),v};
+  if(iq&&qc<64)qt[qc++]={m,a};EI(mcap(m)&&a<6&&v<6&&cc<32)ct[cc++]={a,t,v};
  }
  if(!leg)RT ex?al:(chk?-MATE+ply:0);
+ if(best>=bt&&abs(best)<MTH)best=(best*d+bt)/(d+1);
+ // The previous quiet move held this node below alpha: credit it.
+ if(best<=oa&&pr&&!mtact(pr)&&mp[ply-1]!=NO){int pb=bon*/*@PRB 0 128*/18/64;uh(T.hi[b.side^1][mf(pr)][mt(pr)],pb);uch(ply-1,mp[ply-1]*64+mto[ply-1],pb,b.side^1);}
  if(!ex){
   u8 bd=best>=bt?2:(best>oa?1:3);
-  store(b.h,bm,best,chk?NOEV:raw,d,bd,ply);
+  store(b.h,bm,best,raw,d,bd,ply,tpv[ply]);
   if(!chk&&!(bm&&mtact(bm))&&abs(best)<MTH&&(bd==1||(bd==2&&best>sev)||(bd==3&&best<sev)))upd_c(b,ply,d,best-sev);
  }
  RT best;
@@ -956,12 +1078,13 @@ TC int ab(const Board&b,int d,int ply,int al,int bt,bool cnull,bool cut,u16 pr){
 
 TC u16 go(const Board&b,const vector<u64>&gh){
  nodes=sel=0;stop=0;
- hv3(T.hi);hv3(T.chi[0]);hv3(T.chi[1]);hv3(T.phi);
+ int hd=/*@HDC 0 64*/30,he=/*@HDD 0 64*/56;
+ hv3(T.hi,hd);hv3(T.chi[0],hd);hv3(T.chi[1],hd);hv3(T.phi,hd);
  // Piece-specific continuation entries get fewer samples.
- if(!(ttag&3)){hv3(T.ch1);hv3(T.ch2);}
- Z(T.kil);Z(excl);for(int&p:mp)p=NO;Z(dext);nmp_p=0;Z(rn);
+ hv3(T.ch1,he);hv3(T.ch2,he);
+ Z(T.kil);Z(excl);for(int&p:mp)p=NO;Z(rdc);Z(cfc);nmp_p=0;Z(rn);
  hlen=0;size_t gs=gh.size()>880?gh.size()-880:0;for(size_t i=gs;i<gh.size();++i)hst[hlen++]=gh[i];
- refresh(b);ttag=(ttag+1)&63;
+ refresh(b);ttag=(ttag+1)&31;
  ML raw,leg;gen<0>(b,raw);
  F(i,raw.n){
   u16 m=raw.m[i];
@@ -970,17 +1093,18 @@ TC u16 go(const Board&b,const vector<u64>&gh){
  }
  if(!leg.n)RT 0;
  u16 best=leg.m[0],pbm=0;int bsc=0,psc=0,stab=0,md=(leg.n==1&&!ft&&soft<(1ll<<59))?1:((leg.n==1&&maxd>4)?4:min(maxd,MP-2));
+ bool ck=b.chk(b.side);
  for(int d=1;d<=md;++d){
-  sel=0;ibm=0;isc=-INF;int sc;
+  sel=0;ibm=0;isc=-INF;int sc;rdp=d;
   if(d>=5&&abs(psc)<MTH-100){
-   int dl=14,a=max(-INF,psc-dl),bt=min(INF,psc+dl),dd=d;
+   int dl=/*@ASD 4 30*/11,a=max(-INF,psc-dl),bt=min(INF,psc+dl),dd=d;
    for(;;){
-    sc=ab(b,dd,0,a,bt,1,0,0);if(stop)break;
+    sc=ab(b,dd,0,a,bt,0,0,ck,0);if(stop)break;
     if(sc<=a){bt=(a+bt)/2;a=max(-INF,sc-dl);dd=d;}
     EI(sc>=bt){bt=min(INF,sc+dl);if(dd>1)--dd;}else break;
-    dl+=dl/2+12;if(dl>1200){a=-INF;bt=INF;}
+    dl+=dl*/*@ASG 16 128*/27/64+12;if(dl>1200){a=-INF;bt=INF;}
    }
-  }else sc=ab(b,d,0,-INF,INF,1,0,0);
+  }else sc=ab(b,d,0,-INF,INF,0,0,ck,0);
   if(stop){if(ibm&&(d==1||isc>bsc)){best=ibm;bsc=isc;}break;}
   if(pvl[0]>0&&pv[0][0])best=pv[0][0];
   if(best==pbm)++stab;else{stab=0;pbm=best;}
@@ -991,11 +1115,10 @@ TC u16 go(const Board&b,const vector<u64>&gh){
   if(pvl[0]>0){cout<<" pv";F(i,min(pvl[0],16))cout<<' '<<muci(pv[0][i]);}
   cout<<endl;
   if(!ft&&soft<(1ll<<59)){
-   double fr=nodes?double(rn[(mf(best)<<6)|mt(best)])/nodes:0.5;
-   double scl=d>=7?CL(1.5-fr,0.55,1.35):1.0;
-   if(stab>=5&&dr<=10)scl*=0.85;
-   if(dr>=35)scl*=1.45;
-   if(dr>=80)scl*=1.45;
+   int fr=rn[(mf(best)<<6)|mt(best)]*100/max<u64>(nodes,1);
+   double scl=d>=7?CL(/*@TMA 100 220*/150-fr*/*@TMB 40 200*/100/100,/*@TMC 20 90*/55,/*@TMD 100 220*/135)*.01:1.0;
+   if(stab>=5&&dr<=10)scl*=/*@TMS 50 100*/85*.01;
+   scl*=1+CL(dr,0,/*@TMX 20 160*/80)*/*@TMF 0 160*/70*.0001;
    if(el>=min(hard,i64(soft*scl)))break;
   }
   if(sc>=MTH&&d>=6)break;
@@ -1061,9 +1184,9 @@ int main(){
     i64 us=max(1ll,mt_-OVH);
     if(mt_<=80)soft=hard=max(1ll,mt_/6);
     else{
-     i64 dv=CL(mtg>0?mtg:30ll,2ll,40ll),bs=us/dv+mi*3/4;
+     i64 dv=CL<i64>(mtg>0?mtg:/*@TMN 10 40*/17,2,45),bs=us/dv+mi*/*@TMI 40 120*/75/100;
      i64 hc=mt_<1000?max(5ll,us/4):us*50/100;
-     hard=max(5ll,min(bs*3,hc));
+     hard=max(5ll,min(bs*/*@TMH 15 80*/45/10,hc));
      soft=max(4ll,min(bs,hard*60/100));
     }
    }EI(!hl_){soft=hard=100;ft=1;}
@@ -1072,7 +1195,6 @@ int main(){
    string ms=muci(bm);
    if(inf||ip){pd=ms;pond=ip;}else cout<<"bestmove "<<ms<<endl;
   }EI(!pd.empty()&&(c=="stop"||(c=="ponderhit"&&pond))){cout<<"bestmove "<<pd<<endl;pd.clear();pond=0;}
-  EI(c=="kpk"){int d=0;int r=kprobe(b,d);cout<<"kpk "<<r<<" "<<d<<endl;}
   EI(c=="eval"){refresh(b);cerr<<"static eval: "<<neval(b)<<" cp"<<endl;}
   EI(c=="quit")break;
  }
