@@ -24,7 +24,7 @@
 - Lost games against full Stockfish are decided early: its score passes +1.00 for good at move 22 (quartiles 16 and 32).
 
 ## Strength (2026-12-23)
-At 10+0.1 with the ladder's opponent settings and a ladder-like book, on the Ryzen 5900X (18 or 19 games at a time) unless noted. No forfeits.
+At 10+0.1 with the ladder's opponent settings and a ladder-like book, on the Ryzen 5900X (18 or 19 games at a time) unless noted. No forfeits in the Stockfish matches; the Colab head-to-head log kept only scores, so forfeits were not checked there.
 
 | opponent | new | bot of 2026-12-22 |
 |---|---|---|
