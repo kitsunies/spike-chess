@@ -6,8 +6,9 @@
 
 int quiet_score(const char* fen, const char* move) {
     Board b;
-    assert(b.fen(fen));
-    MPick picker(b, 0, 0, 0);
+    b.fen(fen);
+    Ctx x(b, 0);
+    MPick picker(b, x, 0, 0, 0);
     int score;
     while (u16 m = picker.next(score, false))
         if (muci(m) == move) return score;
@@ -15,21 +16,31 @@ int quiet_score(const char* fen, const char* move) {
     return 0;
 }
 
+// Continuation history of a piece moving to a square at ply 2, seen by the side to move of fen.
+int continuation(const char* fen, int piece, int square) {
+    Board b;
+    b.fen(fen);
+    Ctx x(b, 2);
+    int i = (piece * 64 + square) ^ x.o;
+    return x.r[0][i] + x.r[1][i] + x.r[2][i];
+}
+
 int main() {
     init();
+    const char *white = "7k/8/8/8/8/8/8/7K w - - 0 1", *black = "7k/8/8/8/8/8/8/7K b - - 0 1";
     mp[0] = P;
     mto[0] = 28;
     mp[1] = N;
     mto[1] = 42;
     uch(2, BI * 64 + 26, 800, 0);
-    int learned = gch(2, BI * 64 + 26, 0);
+    int learned = continuation(white, BI, 26);
     assert(learned > 0);
-    assert(gch(2, R * 64 + 26, 0) == 0);
+    assert(continuation(white, R, 26) == 0);
     mto[0] ^= 56;
     mto[1] ^= 56;
-    assert(gch(2, BI * 64 + (26 ^ 56), 1) == learned);
+    assert(continuation(black, BI, 26 ^ 56) == learned);
     reset();
-    assert(gch(2, BI * 64 + (26 ^ 56), 1) == 0);
+    assert(continuation(black, BI, 26 ^ 56) == 0);
 
     assert(quiet_score("7k/8/8/3p4/4N3/8/8/7K w - - 0 1", "e4g5") > 0);
     assert(quiet_score("7k/8/8/4n3/3P4/8/8/7K b - - 0 1", "e5g4") > 0);

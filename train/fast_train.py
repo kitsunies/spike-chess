@@ -2,13 +2,14 @@
 """Trains the net of cpp/spike_64k.cpp on the GPU, ten times faster than train_micro_nnue.py.
 
 Records are read in random blocks, shuffled and decoded on the GPU. Architecture:
-  a = clamp(W^T x + b, 0, 1)^2 for both perspectives, d = 96 attack, mobility and pawn counts (see counts)
-  logit = a.Wo[ob] + d.Do[ob] + clamp(a.L1 + d.D1 + c, 0, 1).V[ob] + bo[ob]
+  a = clamp(W^T x + b, 0, 1)^2 for both perspectives, d = 144 attack, mobility, king and pawn counts (see counts)
+  h = clamp(a.L1 + d.D1 + c1, 0, 1), z = clamp((h, h^2).L2 + c2, 0, 1)
+  logit = a.Wo[ob] + d.Do[ob] + h.V[ob] + h^2.V2[ob] + z.V3[ob] + bo[ob]
 
 The size of the packed net is part of the objective: --kb steers it to a target. During the last part of the run the weights
 are frozen one by one on their integer grids (see Snap).
 
-    python fast_train.py --data f0.spkd f1.spkd --hidden 128 --samples 1e10 --rate 8e-6 --kb 21.6 --out net.pt --npz net.npz
+    python fast_train.py --data f0.spkd f1.spkd "uho.spkd*2" --samples 2.6e10 --rate 8e-6 --kb 22 --out net.pt --npz net.npz
 """
 import argparse
 import json
@@ -97,7 +98,7 @@ def fill(x, d):
     return x | step(x, d)
 
 
-ND = 48
+ND = 72
 
 
 def counts(raw):
@@ -144,7 +145,35 @@ def counts(raw):
             o.append(s)
         lt = s64(0x55AA55AA55AA55AA)
         o.append(torch.where(pop(B & lt) > 0, pop(P & lt), 0) + torch.where(pop(B & ~lt) > 0, pop(P & ~lt), 0))  # pawns on our bishops' colour
-        out += o + [pop(own[:, v]) for v in range(5)]
+        o += [pop(own[:, v]) for v in range(5)]
+        # king shelter and pressure, weak squares, outposts, more on passed pawns, pins
+        ALo = AL[1 - c]
+        twoo, seeno = torch.zeros_like(occ), torch.zeros_like(occ)
+        for x in X:
+            twoo, seeno = twoo | seeno & x, seeno | x
+        row = K | step(K, "e") | step(K, "w")
+        z1 = step(row, up)
+        z2 = z1 | step(z1, up)
+        z4 = z2 | step(step(z2, up), up)
+        kf = fill(fill(row, "n"), "s")
+        r1 = s64(0xFF)
+        opn = op[:, 1] | op[:, 2] | op[:, 3] | op[:, 4]
+        espan = fill(step(eP, dn + "e") | step(eP, dn + "w"), dn)
+        ospan = fill(step(P, up + "e") | step(P, up + "w"), up)
+        mid = s64(sum(0xFF << (8 * (r if c == 0 else 7 - r)) for r in (3, 4, 5)))
+        ctr = s64(sum(0x3C << (8 * (r if c == 0 else 7 - r)) for r in (1, 2, 3)))
+        lt_ = s64(0x55AA55AA55AA55AA)
+        b1 = (kb | kr) & op.sum(1)
+        em2 = empty | b1
+        kb2, kr2 = rays(eK, em2, DI) & ~kb, rays(eK, em2, OR) & ~kr
+        minor = own[:, 1] | B
+        o += [pop(P & z2), pop(eP & z4), pop(kf & ~files & r1), pop(kf & ~ef & r1),
+              pop(A[1] & ring), pop(A[2] & ring), pop(A[3] & ring), pop(A[2] & kb & nk),
+              pop(AL[c] & ring & ~(X[0] | X[1] | X[2] | X[3])), pop(A[5] & ~own.sum(1) & nk), pop(A[5] & op.sum(1) & nk), pop(AL[c] & opn & ~X[0]),
+              pop(minor & A[0] & mid & ~espan), pop(ctr & ~X[0] & ~P), pop(step(P, up) & X[0] & ~ospan), pop(passed & A[0]),
+              pop(passed & ~fill(step(occ, dn), dn)), pop(front & ALo), pop(R & fill(step(passed, dn), dn)), pop((B | own[:, 4]) & kb2) + pop((R | own[:, 4]) & kr2),
+              pop(B & lt_), pop(B & ~lt_), pop(minor & step(P, dn)), pop(AL[c] & ALo & ~X[0] & ~twoo)]
+        out += o
     return torch.stack(out, 1)
 
 
@@ -153,11 +182,13 @@ class Loader:
     """Random blocks from memory-mapped SPKD files, handed over as shuffled GPU tensors."""
 
     def __init__(self, files, dev, chunk, val, seed):
+        mult = [float(f.split("*")[1]) if "*" in f else 1.0 for f in files]
+        files = [f.split("*")[0] for f in files]
         self.maps = [np.memmap(f, np.uint8, "r", offset=16)[: (os.path.getsize(f) - 16) // REC * REC].reshape(-1, REC) for f in files]
         self.n = sum(len(m) for m in self.maps)
         self.dev, self.chunk, self.blk = dev, chunk, 1 << 16
-        self.val_hi = [int(len(m) * val) // self.blk * self.blk for m in self.maps]  # the head of each file is validation
-        self.w = np.array([len(m) - v for m, v in zip(self.maps, self.val_hi)], float)
+        self.val_hi = [int(len(m) * val) // self.blk * self.blk if len(m) * val > 2 * self.blk else 0 for m in self.maps]  # the head of each file is validation
+        self.w = np.array([(len(m) - v) * k for m, v, k in zip(self.maps, self.val_hi, mult)], float)
         self.w /= self.w.sum()
         self.q, self.free, self.files = queue.Queue(), queue.Queue(), files
         for _ in range(4):  # fixed pool, recycled through done(): fresh pinned buffers pile up in host memory
@@ -169,6 +200,8 @@ class Loader:
         k = max(1, n // len(self.maps))
         out = []
         for m, hi in zip(self.maps, self.val_hi):
+            if hi <= self.blk:  # too small for a validation part
+                continue
             k_ = min(k, hi - self.blk)
             out.append(np.array(m[np.linspace(0, hi - self.blk - 1, k_).astype(np.int64)]))  # one block of guard before training data
         return torch.from_numpy(np.concatenate(out)).to(self.dev)
@@ -240,18 +273,20 @@ mm = MM.apply
 
 
 class Net(nn.Module):
-    def __init__(s, H, M):
+    def __init__(s, H, M, L):
         super().__init__()
-        s.H, s.M = H, M
+        s.H, s.M, D = H, M, 2 * ND
         s.ft = nn.Parameter(torch.randn(768, H) * 0.08)
         s.fb = nn.Parameter(torch.zeros(H))
         s.ow = nn.Parameter(torch.randn(8, 2 * H) * 0.05)
         s.ob = nn.Parameter(torch.zeros(8))
-        s.do = nn.Parameter(torch.zeros(8, 2 * ND))
+        s.do = nn.Parameter(torch.zeros(8, D))
         s.l1 = nn.Parameter(torch.randn(2 * H, M) * 0.05)
+        s.d1 = nn.Parameter(torch.randn(D, M) * 0.02)
         s.lb = nn.Parameter(torch.full((M,), 0.25))
-        s.v = nn.Parameter(torch.zeros(8, M))
-        s.d1 = nn.Parameter(torch.randn(2 * ND, M) * 0.02)
+        s.l2 = nn.Parameter(torch.randn(2 * M, L) * 0.1)
+        s.b2 = nn.Parameter(torch.full((L,), 0.25))
+        s.v, s.v2, s.v3 = (nn.Parameter(torch.zeros(8, n)) for n in (M, M, L))
 
     def forward(s, u, t, ob, d, qat):
         q = ste if qat else lambda x, *_: x
@@ -261,31 +296,34 @@ class Net(nn.Module):
         def acc(i):  # weights are multiples of 1/32, so the bf16 sums stay exact up to 8.0 and everything above 1.0 is clamped
             return (mm(torch.zeros(len(i), 769, device=i.device, dtype=BIG).scatter_(1, i, 1.0), W, True) + q(s.fb, 32, 512)).clamp(0, 1)
         a, d = torch.cat((acc(u), acc(t)), 1) ** 2, d / 8
-        h = mm(q(a, 128, 128), q(s.l1, 32, 127), False) + mm(d, q(s.d1, 32, 127), False) + q(s.lb, 512, 32767)  # 8-bit activations
+        h = (mm(q(a, 128, 128), q(s.l1, 32, 127), False) + mm(d, q(s.d1, 32, 127), False) + q(s.lb, 512, 32767)).clamp(0, 1)  # 8-bit activations
+        h = torch.cat((h, h * h), 1)
+        z = (mm(h, q(s.l2, 64, 255), False) + q(s.b2, 512, 32767)).clamp(0, 1)
         # all 8 buckets, one is gathered at the end: indexing ow[ob] has a slow backward
-        y = mm(a, q(s.ow, 64, 255).T, False) + mm(d, q(s.do, 64, 255).T, False) + mm(h.clamp(0, 1), q(s.v, 64, 255).T, False) + s.ob
+        y = sum(mm(x, q(w, 64, 255).T, False) for x, w in ((a, s.ow), (d, s.do), (h, torch.cat((s.v, s.v2), 1)), (z, s.v3))) + s.ob
         return y.gather(1, ob[:, None])[:, 0]
 
     def rate(s):
         """Packed size in KB, up to a constant. tools/pack_64k.py codes a feature weight as its distance from what its neighbours
         predict and adapts to the local scale, so a value x costs about 2 log2(1 + |x|) bits, a hidden-layer weight 1.6 of those."""
-        W, bits = s.ft.view(12, 8, 8, -1) * 32, lambda x: torch.log2(1 + x.abs()).sum()
+        W, bits = s.ft.view(12, 8, 8, -1), lambda x: torch.log2(1 + 32 * x.abs()).sum()
         r = 2 * (bits(W[:, 1:, 1:] - (W[:, 1:, :-1] + W[:, :-1, 1:]) / 2) + bits(W[:, 0, 1:] - W[:, 0, :-1]) + bits(W[:, 1:, 0] - W[:, :-1, 0]))
-        return (r + 1.6 * (bits(s.l1 * 32) + bits(s.d1 * 32))) / 6966
+        return (r + 1.6 * (bits(s.l1) + bits(s.d1) + bits(s.l2))) / 6966
 
     @torch.no_grad()
     def clip(s):
-        s.ow.clamp_(-255 / 64, 255 / 64)
-        s.v.clamp_(-255 / 64, 255 / 64)
+        for x in (s.ow, s.v, s.v2, s.v3, s.l2):
+            x.clamp_(-255 / 64, 255 / 64)
         s.l1.clamp_(-127 / 32, 127 / 32)
-        g = s.l1.view(-1, 16, s.M)  # the engine adds up 16 inputs in 16 bits: each sign may reach 255/32, keep some room
-        g *= (7.5 / torch.maximum(g.clamp(min=0).sum(1, True), -g.clamp(max=0).sum(1, True))).clamp(max=1)
+        g = s.l1.view(-1, 16, 2, s.M)  # the engine adds up inputs 2n and 2n + 1 of every 32 in 16 bits: each sign may reach 255/32
+        g *= (7.5 / torch.maximum(g.clamp(min=0).sum((0, 2), True), -g.clamp(max=0).sum((0, 2), True)).clamp(min=1e-6)).clamp(max=1)
 
 
 class Snap:
     """Moves the weights onto their integer grids a few at a time, always those that happen to be closest to a grid point.
     The others keep training with exact gradients and absorb the error, which beats fake-quantizing everything at once."""
-    GRID = {"ft": (32, 512), "fb": (32, 512), "l1": (32, 127), "d1": (32, 127), "ow": (64, 255), "do": (64, 255), "v": (64, 255)}
+    GRID = {"ft": (32, 512), "fb": (32, 512), "l1": (32, 127), "d1": (32, 127), "ow": (64, 255), "do": (64, 255), "v": (64, 255),
+            "v2": (64, 255), "v3": (64, 255), "l2": (64, 255), "b2": (512, 32767)}
 
     def __init__(s, net):
         s.w = [(p, *s.GRID[n]) for n, p in net.named_parameters() if n in s.GRID]
@@ -322,7 +360,8 @@ def quantize(net):
     sq = np.arange(64)
     ft[:, 0, (sq < 8) | (sq >= 56)] = 0  # pawns never stand there
     ft[0, 5, sq % 8 >= 4] = 0            # own king is mirrored to files a-d
-    return {"ft": ft.reshape(768, -1), "fb": r(net.fb, 32, 512), "ow": r(net.ow, 64, 255), "do": r(net.do, 64, 255), "v": r(net.v, 64, 255),
+    return {"l2": r(net.l2, 64, 255), "b2": r(net.b2, 512, 32767),
+            "v2": r(net.v2, 64, 255), "v3": r(net.v3, 64, 255), "ft": ft.reshape(768, -1), "fb": r(net.fb, 32, 512), "ow": r(net.ow, 64, 255), "do": r(net.do, 64, 255), "v": r(net.v, 64, 255),
             "ob": r(net.ob, 8192, 1 << 20), "l1": r(net.l1, 32, 127).T, "d1": r(net.d1, 32, 127).T, "lb": r(net.lb, 512, 32767)}
 
 
@@ -332,9 +371,11 @@ def int_eval(q, raw):
     ob = ob.numpy()
     W = np.concatenate([q["ft"], np.zeros((1, q["ft"].shape[1]), np.int32)])
     a = np.concatenate([np.clip(W[i.numpy()].sum(1) + q["fb"], 0, 32) for i in (u, t)], 1).astype(np.int64) ** 2
-    d = counts(raw).numpy()
-    h = (a + 4 >> 3) @ q["l1"].T + d @ q["d1"].T * 16 + q["lb"] * 8
-    s = (a * q["ow"][ob]).sum(1) + (d * q["do"][ob]).sum(1) * 128 + (np.clip(h >> 2, 0, 1024) * q["v"][ob]).sum(1)
+    d = counts(raw).numpy().astype(np.int64)
+    h = np.clip(((a + 4 >> 3) @ q["l1"].T + d @ q["d1"].T * 16 + q["lb"] * 8) >> 2, 0, 1024)
+    h2 = h * h >> 10
+    z = np.clip((np.concatenate([h, h2], 1) @ q["l2"] + q["b2"] * 128) >> 6, 0, 1024)
+    s = (a * q["ow"][ob]).sum(1) + (d * q["do"][ob]).sum(1) * 128 + (h * q["v"][ob]).sum(1) + (h2 * q["v2"][ob]).sum(1) + (z * q["v3"][ob]).sum(1)
     r = (np.where(s < 0, s + 7, s) // 8 + q["ob"][ob]) * 400
     return np.where(r < 0, r + 8191, r) >> 13
 
@@ -342,8 +383,9 @@ def int_eval(q, raw):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", required=True)
-    ap.add_argument("--hidden", type=int, default=128)
-    ap.add_argument("--mlp", type=int, default=32, help="units of the hidden layer, a multiple of 16")
+    ap.add_argument("--hidden", type=int, default=192, help="feature units per side")
+    ap.add_argument("--mlp", type=int, default=16, help="units of the first hidden layer, a multiple of 16")
+    ap.add_argument("--l2", type=int, default=32, help="units of the second hidden layer, a multiple of 8")
     ap.add_argument("--samples", type=float, default=1e9)
     ap.add_argument("--batch", type=int, default=65536)
     ap.add_argument("--reuse", type=int, default=4, help="how often each loaded position is drawn on average")
@@ -355,6 +397,9 @@ def main():
     ap.add_argument("--wdl", type=float, default=0.15)
     ap.add_argument("--rate", type=float, default=0.0, help="price of one KB of packed net (see net.rate) in units of the loss")
     ap.add_argument("--kb", type=float, default=0.0, help="adjust that price until net.rate() is this large")
+    ap.add_argument("--steer", type=float, default=3e-5)
+    ap.add_argument("--steer-to", type=float, default=0.85)
+    ap.add_argument("--log", type=float, default=0.1)
     ap.add_argument("--init", help="checkpoint to start from")
     ap.add_argument("--chunk", type=int, default=1 << 22)
     ap.add_argument("--val", type=float, default=0.01)
@@ -365,7 +410,7 @@ def main():
     torch.manual_seed(a.seed)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ld = Loader(a.data, dev, a.chunk, a.val, a.seed)
-    net = Net(a.hidden, a.mlp).to(dev)
+    net = Net(a.hidden, a.mlp, a.l2).to(dev)
     if a.init:
         net.load_state_dict(torch.load(a.init, map_location="cpu", weights_only=True)["model"])
     vr = ld.val(1 << 20)
@@ -411,8 +456,8 @@ def main():
             if a.rate and p < a.freeze:
                 kb = net.rate()
                 obj = loss + lam * kb
-                if a.kb and 0.01 < p < a.qat:  # steer the penalty until the net has the wanted size
-                    lam = lam * torch.exp(3e-5 * (kb.detach() - a.kb))
+                if a.kb and 0.01 < p < a.steer_to:  # steer the penalty until the net has the wanted size
+                    lam = lam * torch.exp(a.steer * (kb.detach() - a.kb))
             opt.zero_grad(set_to_none=True)
             obj.backward()
             opt.step()
@@ -428,7 +473,9 @@ def main():
         if seen >= total and best[1]:
             net.load_state_dict(best[1])
         if seen / total >= nxt or seen >= total:
-            nxt += 0.1
+            nxt += a.log
+            if a.out and os.path.exists(a.out + ".kb"):  # the size target can be corrected during a long run
+                a.kb = float(open(a.out + ".kb").read())
             print(f"{seen/1e6:8.0f}M lr {lr:.2e} train {tl.item()/tn:.6f} val {val(0):.6f} rounded {val(1):.6f} kb {net.rate().item():.2f} lam {lam.item():.2e}  {seen/(time.time()-t0)/1e6:.2f}M/s", flush=True)
             tl.zero_()
             tn = 0

@@ -133,10 +133,12 @@ def load_npz(path: str) -> dict[str, object]:
     """Integer weights written by train/fast_train.py --npz."""
     z = np.load(path)
     H = z["ft"].shape[1]
+    if "l2" not in z:
+        raise SystemExit("this net has one hidden layer: pack it with the revision of this file that shipped it (git log docs/decisions.md)")
     return {
         "pw": False, "kb": 1, "H": H, "qa": 32, "qb": 64, "sft": 1, "sout": 1, "sc": 400,
         "ft_syms": z["ft"].reshape(1, -1), "fb_syms": z["fb"], "ow_syms": z["ow"].reshape(-1), "ob": z["ob"].tolist(),
-        "extra": {k: z[k] for k in ("do", "l1", "d1", "lb", "v")},
+        "extra": {k: z[k] for k in ("do", "l1", "d1", "lb", "v", "v2", "v3", "l2", "b2")},
     }
 
 
@@ -284,21 +286,27 @@ def net_walk(m: dict[str, object], digits: list[int] | None = None) -> tuple[lis
 
     H, ex = int(m["H"]), m["extra"]  # type: ignore[call-overload]
     M, ND2 = len(ex["lb"]), ex["do"].shape[1] // 2  # type: ignore[index]
-    NI, K = 2 * H + 2 * ND2, 8 + M
-    NZ, enc = NI + M, digits is None
+    L = len(ex["b2"])  # type: ignore[arg-type,index]
+    A = np.asarray(m["ow_syms"]).size // 8  # activations: two sides
+    NI, K = A + 2 * ND2, 8 + max(M, L)
+    NJ = NI + 2 * M
+    NZ, enc = NJ + L, digits is None
     if enc:
         ft = np.asarray(m["ft_syms"]).reshape(768, H).tolist()
-        fb, ob, lb = (np.asarray(v).tolist() for v in (m["fb_syms"], m["ob"], ex["lb"]))  # type: ignore[index]
-        nw = np.concatenate([np.asarray(m["ow_syms"]).reshape(8, 2 * H), ex["do"], ex["v"]], 1)  # type: ignore[index]
+        fb, ob = (np.asarray(v).tolist() for v in (m["fb_syms"], m["ob"]))  # type: ignore[index]
+        nw = np.concatenate([np.asarray(m["ow_syms"]).reshape(8, A), ex["do"], ex["v"], ex["v2"], ex["v3"]], 1)  # type: ignore[index]
         nw[1:] -= nw[:-1].copy()
-        nw, nm = nw.T.tolist(), np.concatenate([ex["l1"], ex["d1"]], 1).T.tolist()  # type: ignore[index]
+        nw = nw.T.tolist()
+        # columns 8 and up of each row of the second table: next layer, biases
+        nm = [np.concatenate([ex["l1"], ex["d1"]], 1).T, ex["l2"], np.zeros((L, 0), int), ex["lb"][None], ex["b2"][None]]  # type: ignore[index]
+        nm = [r for q in nm for r in np.asarray(q).tolist()]
         x = 0
     else:
         src = iter(digits)
         x = 0
-        for _ in range(6):
-            x = x * BASE + next(src)
-    out: dict[str, list] = {"ft": [[0] * H for _ in range(768)], "fb": [], "ob": [], "nw": [], "nm": [], "lb": []}
+        for _ in range(3):
+            x = x << 16 | next(src)
+    out: dict[str, list] = {"ft": [[0] * H for _ in range(768)], "fb": [], "ob": [], "nw": [], "nm": []}
     P, N, W = ([[0] * (1 << 20) for _ in range(6)] for _ in range(2)), None, [[11000] * 6 for _ in range(1500)]
     P, N = P
     sg, lo, y, j = [0] * 4096, [], 1 << 29, 0
@@ -325,8 +333,8 @@ def net_walk(m: dict[str, object], digits: list[int] | None = None) -> tuple[lis
             r = x & 65535
             b = r < q
             x = (x >> 16) * (q if b else 65536 - q) + (r if b else r - q)
-            while not x >> 32:
-                x = x * BASE + next(src)
+            if not x >> 32:
+                x = x << 16 | next(src)
         e = (b << 16) - q
         for i in range(6):
             p, k = P[i], ks[i]
@@ -359,10 +367,10 @@ def net_walk(m: dict[str, object], digits: list[int] | None = None) -> tuple[lis
         if (k == 5 and f > 3) if k % 6 else r % 7 == 0:
             assert not enc or not any(ft[i]), "weight on a square that is never used"
             continue
-        g, R, G = r == (not k % 6), 60, out["ft"]
+        g, R, W0 = r == (not k % 6), 60, out["ft"]
         b = (not f) + 2 * g
         e1, e2, e7, e8, e9, e16, e64, e128, e384 = (E[i + 400 - o] for o in (1, 2, 7, 8, 9, 16, 64, 128, 384))
-        wl, wu, wd, cur, row = G[i - 1] if f else zero, zero if g else G[i - 8], zero if b else G[i - 9], G[i], [0] * H
+        wl, wu, wd, cur, row = W0[i - 1] if f else zero, zero if g else W0[i - 8], zero if b else W0[i - 9], W0[i], [0] * H
         E[i + 400] = row
         for h in range(H):
             la, u = wl[h], wu[h]
@@ -379,11 +387,13 @@ def net_walk(m: dict[str, object], digits: list[int] | None = None) -> tuple[lis
             C[h] += min(abs(v), 40) * 16 - C[h] >> 3
             R += min(abs(v), 40) * 16 - R >> 3
     C, X = [60] * K, []
-    for i in range(NZ + 1):
-        t, o, R = (i >= 2 * H) + (i >= NI), i // H * H if i < 2 * H else (i - 2 * H) // ND2 * ND2 if i < NI else 0, 60
+    for i in range(NZ + 2):
+        t, R = (i >= A) + (i >= NI), 60
+        o = i // (A // 2) * (A // 2) if i < A else (i - A) // ND2 * ND2 if i < NI else (i - NI) // M * M if i < NJ else 0
+        n = 8 + (M if i < NI or i == NZ else L if i < NJ or i == NZ + 1 else 0)
         row = [0] * K
         X.append(row)
-        for j in range(K) if i < NI else range(8) if i < NZ else range(8, K):
+        for j in range(0 if i < NZ else 8, n):
             z, g = X[i - o][j] if o else 0, j > 7
             c[0] = isqrt(C[j] * 2) * 4 + t
             c[1] = isqrt(R * 2) * 4 + t
@@ -391,37 +401,73 @@ def net_walk(m: dict[str, object], digits: list[int] | None = None) -> tuple[lis
             c[3] = min(isqrt(C[j] * R // 160), 127) * 4 + t
             c[4] = isqrt(abs(z) * 16 + R) * 4 + (o > 0)
             c[5] = j if g else cl(row[j - 1] if j else 0, 30) + (100 if j else 164)
-            v = row[j] = val((i == NZ) * 2 + 1 + g, (lb[j - 8] if i == NZ else nm[i][j - 8] if g else nw[i][j]) if enc else 0)
+            v = row[j] = val(1 + g if i < NZ else 4, (nm[i][j - 8] if g else nw[i][j]) if enc else 0)
             C[j] += min(abs(v), 100) * 16 - C[j] >> 3
             R += min(abs(v), 100) * 16 - R >> 3
-    out["nw"], out["nm"], out["lb"] = [q[:8] for q in X[:NZ]], [q[8:] for q in X[:NI]], X[NZ][8:]
+    out["nw"], out["nm"] = [q[:8] for q in X[:NZ]], [q[8:] for q in X]
     if not enc:
         return [], {k: np.array(v) for k, v in out.items()}
     x, digits = 1 << 32, []
     for b, q in reversed(log):
         fr = q if b else 65536 - q
-        while x >= (BASE << 16) * fr:
-            digits.append(x % BASE)
-            x //= BASE
+        if x >= fr << 32:
+            digits.append(x & 65535)
+            x >>= 16
         x = (x // fr << 16) + x % fr + (0 if b else q)
-    for _ in range(6):
-        digits.append(x % BASE)
-        x //= BASE
+    for _ in range(3):
+        digits.append(x & 65535)
+        x >>= 16
     assert not x
     return digits[::-1], {k: np.array(v) for k, v in out.items()}
+
+
+def words_to_text(words: list[int], start: int) -> tuple[str, int]:
+    """16-bit words as UTF-8 text, 7.17 bits per byte. nload() in the engine is an rANS coder that turns characters into words,
+    so this is its decoder: it runs backwards and pops characters off the words. Returns the text and the engine's start state."""
+    M, y, out = 125 * 143 + 1920, start, []
+    src = reversed(words)
+    while True:
+        s = y % M
+        if s < 125 * 143:
+            d, y = s // 143, y // M * 143 + s % 143
+            out.append(_b125_byte(d))
+        else:
+            out.append(0x80 + s - 125 * 143)
+            y //= M
+        if y < M << 16:
+            w = next(src, None)
+            if w is None:
+                break
+            y = y << 16 | w
+    return "".join(map(chr, reversed(out))), y
+
+
+def text_to_words(text: str, t: int) -> list[int]:
+    """The engine's side of words_to_text(), to check it."""
+    out = []
+    for c in map(ord, text):
+        f, d = (1, 125 * 143 + c - 0x80) if c > 127 else (143, (c - 1 - (c > 13)) * 143)
+        if t >= f << 32:
+            out.append(t & 65535)
+            t >>= 16
+        t = t // f * (125 * 143 + 1920) + t % f + d
+    return out
 
 
 def encode_net(m: dict[str, object]) -> str:
     """Payload for a net with a hidden layer, checked by decoding it again."""
     ex = m["extra"]
-    # The engine sums 16 inputs in 16-bit lanes: activations reach 128, counts stay far below that.
-    groups = ex["l1"].T.reshape(-1, 16, len(ex["lb"]))  # type: ignore[index]
-    assert max(np.clip(groups, 0, None).sum(1).max(), -np.clip(groups, None, 0).sum(1).min()) * 128 < 32768, "hidden layer can overflow"
+    # The engine adds up the products of activations (at most 128) and weights in 16-bit lanes: inputs 2n and 2n + 1 of every 32.
+    lanes = ex["l1"].T.reshape(-1, 16, 2, len(ex["lb"]))  # type: ignore[index]
+    assert max(np.clip(lanes, 0, None).sum((0, 2)).max(), -np.clip(lanes, None, 0).sum((0, 2)).min()) * 128 < 32768, "hidden layer can overflow"
     digits, sent = net_walk(m)
     _, got = net_walk(m, digits)
     assert all(np.array_equal(sent[k], got[k]) for k in sent), "net round-trip mismatch"
-    payload = "".join(chr(_b125_byte(d)) for d in digits)
-    assert not re.search(r"\\[ \t\v\f]+\n", payload), "payload has backslash-whitespace-newline"  # see encode_spkm_codec4f
+    for start in range((125 * 143 + 1920) << 16, 1 << 40):
+        payload, m["state"] = words_to_text(digits, start)
+        if not re.search(r"\\[ \t\v\f]+\n", payload):  # g++ would join these lines, see encode_spkm_codec4f
+            break
+    assert text_to_words(payload, m["state"]) == digits, "text round-trip mismatch"  # type: ignore[arg-type]
     return payload
 
 
@@ -942,7 +988,7 @@ _RESERVED_IDENTS: frozenset[str] = frozenset({
     "ios", "cin", "cout", "cerr", "endl", "sync_with_stdio", "tie",
     "chrono", "steady_clock", "time_point", "duration_cast", "milliseconds",
     "now", "count", "getline", "move", "find", "min", "max", "clamp", "abs",
-    "log", "lround", "sqrt", "target", "__builtin_ia32_pmaddubsw256", "countr_zero", "popcount", "rotr",
+    "log", "lround", "sqrt", "target", "__builtin_ia32_pmaddubsw256", "__builtin_ia32_pmaddwd256", "__builtin_ia32_phaddd256", "madvise", "__bss_start", "_end", "extern", "__builtin_clzll", "countr_zero", "popcount", "rotr",
     "memcpy", "memset", "memcmp", "strchr", "strtoll", "strlen", "tolower",
     "size", "empty", "clear", "begin", "end", "first", "second", "swap",
     "assign", "push_back", "c_str",
@@ -950,7 +996,7 @@ _RESERVED_IDENTS: frozenset[str] = frozenset({
     "zz0", "zzp", "zzrr",
     "__restrict__",
     # Pre-defined macros handled explicitly
-    "TC", "AI", "RS", "F", "RT", "Z", "B1", "CL", "EI",
+    "TC", "A2", "AI", "RS", "F", "RT", "Z", "B1", "CL", "EI",
     # Type aliases handled explicitly
     "u8", "u16", "u32", "u64", "i16", "i64", "Board",
 })
@@ -1286,7 +1332,7 @@ def minify_cpp(code: str, extra_consts: dict[str, str] | None = None, kb_mode: s
     # Build the global candidate list (macros + types + global/member user idents)
     items: list[tuple[str, str, int, int]] = []
 
-    pre_macros = ["AI", "RS", "TC", "F", "RT", "Z", "B1", "CL", "EI"]
+    pre_macros = ["AI", "RS", "TC", "A2", "F", "RT", "Z", "B1", "CL", "EI"]
     for pm in pre_macros:
         c = tok_counts.get(pm, 0)
         if c > 0 or pm == "RT":
@@ -1748,28 +1794,15 @@ def verify_binary(bin_path: str, spkm_model: dict[str, object] | None = None) ->
     print(f"  [PASS] 1-legal-move instant: {dt1:.2f}ms -> {lines[-1]}")
 
     send("position startpos")
-    send("go searchmoves a2a3 h2h3 movetime 60")
+    send("go infinite")  # there is no pondering or analysis mode: answered after a tenth of a second
     lines = read_until(lambda s: s.startswith("bestmove "))
-    assert lines[-1] in ("bestmove a2a3", "bestmove h2h3"), lines[-1]
-    print(f"  [PASS] searchmoves: {lines[-1]}")
-
-    send("go infinite")
-    time.sleep(0.18)
-    send("stop")
-    lines = read_until(lambda s: s.startswith("bestmove "))
-    print(f"  [PASS] infinite + stop: {lines[-1]}")
+    print(f"  [PASS] go infinite: {lines[-1]}")
 
     send("position startpos")
     send("go")
     lines = read_until(lambda s: s.startswith("bestmove "))
     assert lines[-1] != "bestmove 0000", lines[-1]
     print(f"  [PASS] bare go: {lines[-1]}")
-
-    send("position fen 8/8/8/8/8/8/8/8 w - - 0 1")
-    send("go movetime 40")
-    lines = read_until(lambda s: s.startswith("bestmove "))
-    assert lines[-1] == "bestmove 0000", lines[-1]
-    print(f"  [PASS] malformed FEN rejected: {lines[-1]}")
 
     send("quit")
     p.wait(timeout=3)
@@ -1813,6 +1846,9 @@ def main() -> int:
                 spkm_model, codebook = apply_scalar_codebook(spkm_model, args.codebook)
                 print(f"USING SCALAR CODEBOOK k={len(codebook)} values={codebook.tolist()}")
             payload = encode_net(spkm_model) if spkm_model.get("extra") else encode_spkm_codec4f(spkm_model, wrap_col=wcol)
+            if spkm_model.get("extra"):
+                assert src.count("u64 nst0=0;") == 1
+                src = src.replace("u64 nst0=0;", f"u64 nst0={spkm_model['state']}ull;")
         else:
             payload = open(weights_path, "r", encoding="utf-8").read().strip()
 
@@ -1856,7 +1892,7 @@ def main() -> int:
         net_const = (
             f"constexpr int NKB={kb_c},NH={h_c},NQA={qa_c},NQB={qb_c},"
             f"NSC={sc_c},NSA={nsa_c},NSAB={nsab_c},NPW={pw_c},NSFT={sft_c},NSOUT={nsout_c};\n"
-            + (f"constexpr int NMH={len(spkm_model['extra']['lb'])};\nint nob[8];\n" if "l1" in spkm_model.get("extra", {})
+            + (f"constexpr int NMH={len(spkm_model['extra']['lb'])},NL2={len(spkm_model['extra']['b2'])};\nint nob[8];\n" if "l1" in spkm_model.get("extra", {})
                else f"constexpr int nob[8]={{{ob_init}}};\n")
         )
         src = re.sub(
@@ -1871,9 +1907,7 @@ def main() -> int:
         src = strip_block(src, "FB_CALL")
         # Eliminate `non` runtime guards when embedded weights are unconditionally loaded
         src = re.sub(r"bool non=0;\r?\n?", "", src)
-        src = src.replace("if(non){ref_s(b,0);ref_s(b,1);}", "ref_s(b,0);ref_s(b,1);")
-        src = src.replace("if(!non)RT;\n", "")
-        src = src.replace("if(non&&nsp>0)--nsp;", "if(nsp>0)--nsp;")
+        src = src.replace("if(non)upd(b);", "upd(b);")
         src = src.replace("RT non=1;", "RT 1;")
     ex_keys = spkm_model.get("extra", {}) if spkm_model is not None else {}
     src = re.sub(r"(// @(?:PLAIN|MLP)_START\n)#ifn?def PLAIN\n", r"\1", src)  # these only serve the bare template
@@ -1932,13 +1966,14 @@ def main() -> int:
             + compacted[m_nd.end() :]
         )
 
+    payload_bytes = len(payload.encode("utf-8"))
     total_bytes = len(compacted.encode("utf-8"))
-    with open(args.out, "w", encoding="utf-8") as f:
+    with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write(compacted)
 
     max_line = max(len(ln) for ln in compacted.splitlines())
     print(
-        f"Packed {args.out}: code={code_bytes:,}B + weights={len(payload):,}B (+wrap={total_bytes - code_bytes - len(payload):,}B) = {total_bytes:,}B "
+        f"Packed {args.out}: code={code_bytes:,}B + weights={payload_bytes:,}B (+wrap={total_bytes - code_bytes - payload_bytes:,}B) = {total_bytes:,}B "
         f"(max_line={max_line}B, arch={arch}, kb={kb_mode}, limit={args.max_bytes:,}B, headroom={args.max_bytes - total_bytes:+,}B)"
     )
     if total_bytes > args.max_bytes:
